@@ -1,0 +1,55 @@
+app:
+  name: Autonomous Coding Agent
+  interface: terminal
+  log_level: INFO
+  logs_dir: coding_agent/logs
+  output_dir: coding_agent/output
+
+models:
+  local_model: qwen2.5-coder:7b
+  local_model_timeout_seconds: 120
+  ollama_base_url: http://localhost:11434
+  claude_model: claude-sonnet-4-6
+  claude_timeout_seconds: 120
+
+agent:
+  max_iterations: 10
+  repeated_fix_escalation_count: 3
+  audit_clean_passes_required: 2
+
+memory:
+  enabled: true
+  top_k: 5
+  persist_dir: coding_agent/.chroma
+
+project_index:
+  max_file_bytes: 200000
+  include_extensions:
+    - .py
+    - .js
+    - .jsx
+    - .ts
+    - .tsx
+    - .json
+    - .yaml
+    - .yml
+    - .toml
+    - .md
+    - .txt
+  ignore_dirs:
+    - .git
+    - .venv
+    - venv
+    - __pycache__
+    - node_modules
+    - dist
+    - build
+    - .mypy_cache
+    - .pytest_cache
+    - .ruff_cache
+
+tools:
+  use_docker_sandbox: true
+  git_auto_commit: true
+  mutation_testing: false
+

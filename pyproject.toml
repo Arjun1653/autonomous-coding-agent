@@ -1,0 +1,51 @@
+[project]
+name = "autonomous-coding-agent"
+version = "0.1.0"
+description = "Personal autonomous coding agent powered by Claude and local Qwen."
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "rich>=13.7",
+  "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+web = [
+  "fastapi>=0.111",
+  "uvicorn[standard]>=0.29",
+  "sse-starlette>=2.1",
+]
+memory = [
+  "chromadb>=0.5",
+]
+sandbox = [
+  "docker>=7.0",
+]
+mutation = [
+  "mutmut>=2.5",
+  "pytest-cov>=5.0",
+]
+all = [
+  "fastapi>=0.111",
+  "uvicorn[standard]>=0.29",
+  "sse-starlette>=2.1",
+  "chromadb>=0.5",
+  "docker>=7.0",
+  "mutmut>=2.5",
+  "pytest-cov>=5.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["coding_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+

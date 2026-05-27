@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Markdown files
+*.md
+
+# Logs
+*.log
+coding_agent/logs/
+
+# Runtime / ChromaDB
+coding_agent/.chroma/
+*.jsonl
+
+# Output
+coding_agent/output/
+
+# Word docs
+*.docx
+
+# Pytest / mypy / ruff caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# VS Code
+.vscode/
+
+# Windows shortcuts
+*.lnk
