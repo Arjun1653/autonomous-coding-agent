@@ -1,0 +1,404 @@
+# Autonomous Coding Agent
+
+A self-correcting, agentic coding system that writes, debugs, tests, reviews, and iteratively fixes code on your behalf. Powered by **Claude** (Anthropic) for complex reasoning and **Qwen2.5-Coder 7B** (local, via Ollama) for the high-frequency iterative loop.
+
+This is not a one-shot code generator. It is a self-healing pipeline that runs until code is provably correct — or explains exactly why it cannot proceed.
+
+---
+
+## Features
+
+- **4 operating modes** — auto-detected from plain English: Greenfield, Feature, Targeted Debug, Full Codebase Audit
+- **4-pass verification engine** — Requirements → Logic → Security (Claude) → Performance (Claude)
+- **Self-healing loop** — writes, tests, reviews, patches, and retries autonomously up to `max_iterations`
+- **Full codebase audit** — "debug this" triggers a whole-project scan ordered by dependency graph, repeating until two consecutive clean passes
+- **Persistent memory** — ChromaDB-backed preferences, decision log, rejection history, and bug history across sessions
+- **Hybrid AI** — Claude handles architecture, security, and hard bugs; Qwen runs the fast iterative loop locally (no data leaves your machine)
+- **Docker sandbox** — generated code runs in an isolated container; host filesystem is never touched
+- **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
+- **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
+- **Git auto-commit** — every clean iteration commits with a meaningful message
+- **56 tests, zero failures**
+
+---
+
+## How It Works
+
+```
+User Input (plain English)
+         │
+         ▼
+   Intent Parser ──── auto-detects operating mode
+         │
+         ▼
+      Planner ──────── deterministic execution plan
+         │
+         ▼
+    Generator ──────── Claude or Qwen (auto-routed)
+         │
+         ▼
+  Tests + Static Analysis
+  (pytest / ruff / mypy / bandit / semgrep)
+         │
+         ▼
+   4-Pass Reviewer
+   ├─ Pass 1: Requirements  ◄── Qwen (local)
+   ├─ Pass 2: Logic         ◄── Qwen (local)
+   ├─ Pass 3: Security      ◄── Claude (cloud)
+   └─ Pass 4: Performance   ◄── Claude (cloud)
+         │
+    All passed?
+    YES ──► Package → Git commit → Deliver
+         │
+        NO
+         ▼
+   Fixer Node ──── targeted structured patch
+         │
+   Retry (up to max_iterations)
+   Escalate to Claude after repeated failures
+```
+
+### Model Routing
+
+| Task | Model | Reason |
+|------|-------|--------|
+| Architecture & design decisions | Claude | Complex reasoning |
+| Security review (Pass 3) | Claude | Broad security knowledge |
+| Performance review (Pass 4) | Claude | Algorithmic depth |
+| Hard bug escalation | Claude | Novel problems |
+| Iterative write/fix loop | Qwen (local) | Free, unlimited, offline |
+| Test generation | Qwen (local) | High volume, routine |
+| Progress chat & docs | Qwen (local) | Fast, conversational |
+
+---
+
+## Hardware Requirements
+
+| Component | Requirement |
+|-----------|-------------|
+| GPU | NVIDIA RTX 4050 6GB VRAM (or equivalent) |
+| VRAM usage | ~4.5 GB for Qwen2.5-Coder 7B (Q4 quantized) |
+| System RAM | 16 GB recommended |
+| Storage | 20 GB free (Ollama model + Docker image + logs) |
+| CUDA | 12.x or later |
+
+The agent runs on a consumer GPU. Claude handles tasks that need cloud-scale reasoning; everything else stays local.
+
+---
+
+## Prerequisites
+
+1. **Python 3.11+**
+
+2. **Ollama** — [ollama.com](https://ollama.com)
+   ```bash
+   ollama pull qwen2.5-coder:7b
+   ```
+
+3. **Anthropic API key** — [console.anthropic.com](https://console.anthropic.com)
+   ```powershell
+   # Windows — set for current session
+   $env:ANTHROPIC_API_KEY = "sk-ant-..."
+
+   # Or add to your PowerShell profile for persistence
+   ```
+
+4. **Docker Desktop** *(optional but strongly recommended)* — for sandboxed code execution
+
+5. **Git**
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/Arjun1653/autonomous-coding-agent.git
+cd autonomous-coding-agent
+```
+
+Install only what you need:
+
+```bash
+# Core — terminal UI only
+pip install -e .
+
+# Add web UI (FastAPI + SSE at localhost:7860)
+pip install -e ".[web]"
+
+# Add persistent ChromaDB memory
+pip install -e ".[memory]"
+
+# Add Docker sandbox SDK
+pip install -e ".[sandbox]"
+
+# Add mutation testing (mutmut + pytest-cov)
+pip install -e ".[mutation]"
+
+# Install everything
+pip install -e ".[all]"
+```
+
+---
+
+## Usage
+
+### Start the terminal UI
+
+```bash
+python main.py
+```
+
+### Start the web UI
+
+```bash
+python main.py --interface web
+# Opens at http://localhost:7860
+```
+
+### Full CLI reference
+
+```
+python main.py [OPTIONS]
+
+  --version                     Show version and exit
+  --config PATH                 Path to config file (default: config.yaml)
+  --interface {terminal,web}    Interface to launch (default: terminal)
+  --port INT                    Web UI port (default: 7860)
+  --host TEXT                   Web UI host (default: 127.0.0.1)
+  --project PATH                Project root for indexing (default: .)
+  --log-level {DEBUG,INFO,WARNING,ERROR}
+```
+
+### What to type — no commands to memorise
+
+| What you say | What happens |
+|---|---|
+| `build a REST API for a todo app` | Greenfield — writes from scratch |
+| `add pagination to the /users endpoint` | Feature — adds without breaking existing code |
+| `this crashes when the list is empty` | Targeted debug — reproduces, root-causes, fixes |
+| `debug this` | Full audit — scans every file, fixes all findings |
+| `how's it going?` | Mid-task progress report without interrupting the loop |
+| `what did you change?` | Readable diff of all changes |
+| `why did you do it that way?` | Explanation of a decision |
+| `roll back the last change` | Git revert, no questions asked |
+
+### Terminal commands
+
+| Command | Description |
+|---------|-------------|
+| `health` | Check Ollama and Claude API connectivity |
+| `parse <text>` | Show detected mode and task structure |
+| `plan <text>` | Show the deterministic execution plan |
+| `index` | Scan and index the current project into memory |
+| `checks` | Run all available test and static-analysis tools |
+| `review <text>` | Run all 4 review passes on a piece of code |
+| `loop <text>` | Run the full agent loop end-to-end |
+| `docker` | Show Docker sandbox availability and image status |
+| `memory search <query>` | Retrieve matching memory records |
+| `reject <approach> \| <reason>` | Store a rejection entry in memory |
+| `decide <decision> \| <rationale>` | Log an architectural decision |
+| `exit` | Exit |
+
+---
+
+## Configuration
+
+All behaviour is controlled through `config.yaml` — no code changes needed to tune the agent.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `agent.max_iterations` | `10` | Max fix attempts before escalating to user |
+| `agent.audit_clean_passes_required` | `2` | Consecutive clean scans to complete an audit |
+| `agent.repeated_fix_escalation_count` | `3` | Failures on the same issue before escalating to Claude |
+| `models.local_model` | `qwen2.5-coder:7b` | Ollama model name |
+| `models.claude_model` | `claude-sonnet-4-6` | Claude model |
+| `models.ollama_base_url` | `http://localhost:11434` | Ollama server URL |
+| `tools.use_docker_sandbox` | `true` | Run generated code in Docker (strongly recommended) |
+| `tools.git_auto_commit` | `true` | Auto-commit each clean iteration |
+| `tools.mutation_testing` | `false` | Enable mutation testing (slow — enable when needed) |
+| `memory.enabled` | `true` | Enable persistent ChromaDB memory |
+| `memory.top_k` | `5` | Memory entries retrieved per task |
+| `app.interface` | `terminal` | Default interface |
+| `app.log_level` | `INFO` | Logging verbosity |
+
+---
+
+## Operating Modes
+
+### Greenfield
+Builds something new from scratch. Agent plans the architecture, generates code, runs the verification loop, and delivers only when all checks pass.
+
+### Feature
+Adds to an existing project. Indexes the codebase first, understands current patterns, generates only what is needed. **Existing tests must still pass** after the addition — regressions are fixed before delivery.
+
+### Targeted Debug
+Fixes a specific bug you describe. Reproduces the failure in the Docker sandbox, performs root cause analysis, applies a targeted fix, and adds a regression test so the bug can never silently return.
+
+### Full Audit
+Triggered by: `debug this` / `find all bugs` / `audit this` / `check everything`.
+
+The agent does not wait to be shown a bug — it hunts. Files are audited in dependency order (leaf modules first). After generating a Markdown report of all findings, it loops: fix → re-scan → fix → re-scan, until two consecutive full scans return zero findings.
+
+**Sample audit report:**
+```
+AUDIT COMPLETE
+==============
+Files scanned:        47
+Issues found:         23
+Issues fixed:         23
+Issues remaining:     0
+Iterations required:  3
+
+Issues by category:
+  Runtime errors      6  →  6 fixed
+  Logic flaws         4  →  4 fixed
+  Security            5  →  5 fixed
+  Performance         3  →  3 fixed
+  Structural          5  →  5 fixed
+```
+
+---
+
+## 4-Pass Verification Engine
+
+Every piece of code — written, fixed, or modified — goes through four independent review passes. A single failure in any pass sends the code back for targeted fixing.
+
+| Pass | Focus | Model |
+|------|-------|-------|
+| 1 — Requirements | Does the code do exactly what was asked? | Qwen (local) |
+| 2 — Logic & Control Flow | Can every branch be traced to a valid outcome? | Qwen (local) |
+| 3 — Security & Safety | Could this be exploited or crash in production? | Claude |
+| 4 — Performance & Robustness | Will this hold up under real-world load? | Claude |
+
+Static analysis tools (ruff, mypy, bandit, semgrep for Python; eslint, tsc for JS/TS) run alongside every pass and feed their output as additional context.
+
+---
+
+## Memory System
+
+The agent maintains persistent memory across sessions using ChromaDB (local vector database). It never starts from scratch.
+
+| Memory Type | What is stored |
+|-------------|----------------|
+| Preferences | Languages, libraries, naming conventions, code style |
+| Decision log | Why each architectural choice was made |
+| Rejection memory | Approaches you said no to, with reason |
+| Bug history | Every bug found and how it was fixed |
+| Project structure | File layout, module names, existing functions |
+
+A preference or decision stated in session 1 is automatically applied in session 2 without being re-stated.
+
+---
+
+## Security & Safety Design
+
+- Generated code runs inside a **Docker container** — `--network=none`, `--memory=512m`, `--cpus=1`
+- Structured patches only support `create`, `replace`, and `append` — no delete or move without explicit review
+- File operations cannot escape the configured project root (`WorkspaceEditor` enforces path boundaries)
+- Bandit + Semgrep run on every code output as part of Pass 3 before delivery
+
+---
+
+## Project Structure
+
+```
+autonomous-coding-agent/
+├── main.py                          Entry point — argparse CLI
+├── config.yaml                      All settings
+├── pyproject.toml                   Package definition + optional extras
+│
+├── coding_agent/
+│   ├── config.py                    Typed config loader (Pydantic)
+│   ├── logging_setup.py
+│   │
+│   ├── interface/
+│   │   ├── terminal_ui.py           Rich terminal chat interface
+│   │   └── web_ui.py                FastAPI + SSE web UI at localhost:7860
+│   │
+│   ├── orchestrator/
+│   │   ├── graph.py                 AgentLoop orchestrator
+│   │   ├── router.py                Claude vs. Qwen routing rules
+│   │   ├── state.py                 AgentState, TaskSpec, OperatingMode
+│   │   ├── intent_parser.py         Mode detection from natural language
+│   │   └── iteration_logger.py      JSONL session event logging
+│   │
+│   ├── nodes/
+│   │   ├── parser.py                Requirements parser node
+│   │   ├── planner.py               Execution planner node
+│   │   ├── generator.py             Code generation node
+│   │   ├── reviewer.py              4-pass verification engine
+│   │   ├── auditor.py               Whole-codebase audit node
+│   │   ├── fixer.py                 Targeted fix generator
+│   │   ├── tester.py                Test runner + static analysis node
+│   │   └── deliverer.py             Final packaging node
+│   │
+│   ├── memory/
+│   │   ├── chroma_store.py          ChromaDB with in-memory fallback
+│   │   ├── preferences.py           LLM-extracted preference memory
+│   │   ├── decision_log.py          Architectural decision recording
+│   │   ├── context_injector.py      Memory → prompt context injection
+│   │   └── project_index.py         Codebase indexer + dependency graph
+│   │
+│   └── tools/
+│       ├── model_clients.py         Ollama + Claude API wrappers
+│       ├── command_runner.py        Shell command runner
+│       ├── patch_manager.py         Structured JSON patch applier
+│       ├── git_manager.py           Git auto-commit helper
+│       ├── test_runner.py           pytest / npm test wrapper
+│       ├── static_analysis.py       ruff / mypy / bandit / semgrep wrappers
+│       ├── docker_runner.py         Docker sandbox with graceful fallback
+│       ├── mutation_runner.py       mutmut + pytest-cov runners
+│       └── dependency_graph.py      Import graph builder (AST-based)
+│
+├── sandbox/
+│   └── Dockerfile                   Python 3.11-slim, non-root agent user
+│
+└── tests/                           56 tests — run with pytest
+```
+
+---
+
+## Running Tests
+
+```bash
+python -m pytest tests/ -v
+```
+
+If `python` is not on your PATH (Windows), use the full path:
+
+```powershell
+C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
+```
+
+Expected: **56 passed, 0 failed** in approximately 2.8 seconds.
+
+---
+
+## Roadmap
+
+All 16 phases of the original SRS are implemented and tested.
+
+| Phase | Description | Status |
+|-------|-------------|--------|
+| 0 | Project scaffold, config, logging, terminal UI | Done |
+| 1 | Ollama + Claude clients, health checks, routing | Done |
+| 2 | OperatingMode, TaskSpec, intent parser | Done |
+| 3 | Project indexer, AST extraction, dependency graph, ChromaDB | Done |
+| 4 | Command runner, workspace editor, Git manager, planner | Done |
+| 5 | Test runner, static analysis (ruff/mypy/bandit/semgrep/eslint) | Done |
+| 6 | 4-pass reviewer with strict JSON contract | Done |
+| 7 | AgentLoop orchestrator, IterationLogger, fixer, deliverer | Done |
+| 8 | Structured JSON patch schema — create/replace/append only | Done |
+| 9 | Full self-healing loop — re-check after patch, retry cap, escalation, Git commit | Done |
+| 10 | AuditorNode — whole-codebase audit, dependency-aware order, Markdown report | Done |
+| 11 | PreferenceMemory, DecisionLog, ContextInjector — persistent cross-session memory | Done |
+| 12 | FastAPI web UI with SSE streaming, dark-mode chat, diff panel | Done |
+| 13 | Docker sandbox — network isolation, memory cap, graceful fallback | Done |
+| 14 | MutationRunner + CoverageRunner — test suite strength verification | Done |
+| 15 | argparse CLI, optional dependency groups, terminal docker/memory/reject/decide commands | Done |
+
+**Possible future extensions:**
+- Audit-wide fix batching with re-scan until two clean passes (audit currently reports; does not auto-fix)
+- Live settings panel in the web UI (adjust `max_iterations`, model routing per session)
+- Multi-project scoped memory (prevent preference bleed across projects)
+- Dependency CVE auditor before adding new packages

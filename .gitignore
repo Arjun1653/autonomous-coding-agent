@@ -14,8 +14,9 @@ build/
 venv/
 env/
 
-# Markdown files
+# Markdown files (keep README)
 *.md
+!README.md
 
 # Logs
 *.log
@@ -41,3 +42,8 @@ coding_agent/output/
 
 # Windows shortcuts
 *.lnk
+
+# Personal / machine-specific
+.launcher_recent.json
+create_shortcut.ps1
+launch_agent.pyw
