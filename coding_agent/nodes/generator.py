@@ -16,9 +16,9 @@ Output your implementation as a single JSON object — no markdown fences, no ex
 {
   "summary": "one-line description of changes",
   "operations": [
-    {"op": "create",  "path": "relative/path/to/new/file.ext",      "content": "complete file content"},
-    {"op": "replace", "path": "relative/path/to/existing/file.ext",  "content": "complete new file content"},
-    {"op": "append",  "path": "relative/path/to/file.ext",           "content": "content to add at end"}
+    {"operation": "create",  "path": "relative/path/to/new/file.ext",      "content": "complete file content"},
+    {"operation": "replace", "path": "relative/path/to/existing/file.ext",  "content": "complete new file content"},
+    {"operation": "append",  "path": "relative/path/to/file.ext",           "content": "content to add at end"}
   ]
 }
 

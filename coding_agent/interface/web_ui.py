@@ -226,10 +226,9 @@ def _make_app(config: AppSettings, project_root: Path):
         ) from exc
 
     app = FastAPI(title="Autonomous Coding Agent", docs_url=None, redoc_url=None)
-    router = ModelRouter(config)
-    loop = AgentLoop(config=config, project_root=project_root, router=router)
+    health_router = ModelRouter(config)
 
-    # task_id -> progress_queue
+    # task_id -> progress_queue; cleaned up after the stream closes
     _tasks: dict[str, queue.Queue] = {}
 
     @app.get("/", response_class=HTMLResponse)
@@ -243,8 +242,11 @@ def _make_app(config: AppSettings, project_root: Path):
         _tasks[task_id] = progress_queue
 
         def run_loop():
+            # Fresh AgentLoop per request — avoids shared _failure_counts and
+            # the logger monkey-patching race that occurred with a shared instance.
             try:
-                original_write = loop.logger.write_event
+                request_loop = AgentLoop(config=config, project_root=project_root)
+                original_write = request_loop.logger.write_event
 
                 def emit_write(session_id, event_type, payload):
                     original_write(session_id, event_type, payload)
@@ -252,9 +254,8 @@ def _make_app(config: AppSettings, project_root: Path):
                     if msg:
                         progress_queue.put({"type": "progress", "message": msg})
 
-                loop.logger.write_event = emit_write
-                result = loop.run(query)
-                loop.logger.write_event = original_write
+                request_loop.logger.write_event = emit_write
+                result = request_loop.run(query)
                 progress_queue.put({"type": "done", "result": _serialise_result(result)})
             except Exception as exc:
                 progress_queue.put({"type": "error", "message": str(exc)})
@@ -274,6 +275,7 @@ def _make_app(config: AppSettings, project_root: Path):
                     item = pq.get_nowait()
                     yield f"data: {json.dumps(item)}\n\n"
                     if item["type"] in {"done", "error"}:
+                        _tasks.pop(task_id, None)
                         break
                 except queue.Empty:
                     yield ": heartbeat\n\n"
@@ -287,7 +289,7 @@ def _make_app(config: AppSettings, project_root: Path):
 
     @app.get("/health")
     async def health():
-        checks = router.health_checks()
+        checks = health_router.health_checks()
         return JSONResponse({"models": [{"provider": c.provider, "available": c.available, "detail": c.detail} for c in checks]})
 
     return app

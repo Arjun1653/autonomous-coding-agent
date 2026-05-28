@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +10,8 @@ from pydantic import BaseModel, Field
 
 from coding_agent.memory.chroma_store import ChromaStore, MemoryRecord
 from coding_agent.tools.model_clients import ModelClient
+
+_log = logging.getLogger(__name__)
 
 
 class Preference(BaseModel):
@@ -58,19 +62,22 @@ class PreferenceMemory:
             self._store_preferences(preferences)
             return preferences
         except Exception:
+            _log.debug("Preference extraction failed", exc_info=True)
             return []
 
     def store_rejection(self, approach: str, reason: str) -> None:
+        stable_id = hashlib.sha256((approach + reason).encode()).hexdigest()[:16]
         record = MemoryRecord(
-            id=f"rejection:{hash(approach + reason)}",
+            id=f"rejection:{stable_id}",
             text=f"Rejected approach: {approach}. Reason: {reason}",
             metadata={"type": "rejection", "project": self.project, "approach": approach[:200]},
         )
         self.store.add([record])
 
     def store_bug(self, file: str, issue: str, fix: str) -> None:
+        stable_id = hashlib.sha256((file + issue).encode()).hexdigest()[:16]
         record = MemoryRecord(
-            id=f"bug:{hash(file + issue)}",
+            id=f"bug:{stable_id}",
             text=f"Bug in {file}: {issue}. Fix applied: {fix}",
             metadata={"type": "bug_history", "project": self.project, "file": file},
         )

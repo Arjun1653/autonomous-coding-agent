@@ -16,19 +16,21 @@ class MemoryRecord:
 
 class InMemoryStore:
     def __init__(self) -> None:
-        self.records: list[MemoryRecord] = []
+        self._by_id: dict[str, MemoryRecord] = {}
 
     def add(self, records: list[MemoryRecord]) -> None:
-        self.records.extend(records)
+        for record in records:
+            self._by_id[record.id] = record
 
     def search(self, query: str, top_k: int = 5) -> list[MemoryRecord]:
         query_terms = {term.lower() for term in query.split()}
+        all_records = list(self._by_id.values())
 
         def score(record: MemoryRecord) -> int:
             haystack = f"{record.text} {' '.join(record.metadata.values())}".lower()
             return sum(1 for term in query_terms if term in haystack)
 
-        ranked = sorted(self.records, key=score, reverse=True)
+        ranked = sorted(all_records, key=score, reverse=True)
         return [record for record in ranked if score(record) > 0][:top_k]
 
 
@@ -80,7 +82,11 @@ class ChromaStore:
         if self._collection is None:
             return self.fallback.search(query, limit)
 
-        result = self._collection.query(query_texts=[query], n_results=limit)
+        count = self._collection.count()
+        if count == 0:
+            return []
+        n = min(limit, count)
+        result = self._collection.query(query_texts=[query], n_results=n)
         ids = result.get("ids", [[]])[0]
         documents = result.get("documents", [[]])[0]
         metadatas = result.get("metadatas", [[]])[0]
@@ -92,7 +98,7 @@ class ChromaStore:
     def delete(self, record_id: str) -> None:
         """Remove a record by ID (no-op when not found)."""
         if self._collection is None:
-            self.fallback.records = [r for r in self.fallback.records if r.id != record_id]
+            self.fallback._by_id.pop(record_id, None)
             return
         try:
             self._collection.delete(ids=[record_id])

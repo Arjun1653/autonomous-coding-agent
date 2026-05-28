@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
@@ -27,8 +28,9 @@ class DecisionLog:
             alternatives=alternatives or [],
             project=self.project,
         )
+        stable_id = hashlib.sha256(decision.encode()).hexdigest()[:16]
         record = MemoryRecord(
-            id=f"decision:{self.project}:{hash(decision)}",
+            id=f"decision:{self.project}:{stable_id}",
             text=(
                 f"Decision: {entry.decision}. "
                 f"Rationale: {entry.rationale}. "

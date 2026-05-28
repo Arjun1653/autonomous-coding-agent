@@ -100,6 +100,7 @@ class AgentLoop:
             )
 
     def run(self, user_input: str, changed_files: dict[str, str] | None = None) -> AgentLoopResult:
+        self._failure_counts.clear()
         session_id = uuid4().hex[:12]
         task = self.parser.run(user_input).task
         self.logger.write_event(session_id, "task_parsed", task.model_dump(mode="json"))

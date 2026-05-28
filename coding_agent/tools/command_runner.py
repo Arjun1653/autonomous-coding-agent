@@ -24,20 +24,33 @@ class CommandRunner:
     def run(self, command: list[str], cwd: str | Path, timeout_seconds: int = 120) -> CommandResult:
         working_dir = Path(cwd).resolve()
         try:
-            completed = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 cwd=working_dir,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_seconds,
-                check=False,
             )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+                return CommandResult(
+                    command=command,
+                    cwd=working_dir,
+                    exit_code=124,
+                    stdout=stdout or "",
+                    stderr=stderr or "",
+                    skipped=False,
+                    skip_reason=f"Timed out after {timeout_seconds}s",
+                )
             return CommandResult(
                 command=command,
                 cwd=working_dir,
-                exit_code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
+                exit_code=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
             )
         except FileNotFoundError as exc:
             return CommandResult(
@@ -48,15 +61,5 @@ class CommandRunner:
                 stderr=str(exc),
                 skipped=True,
                 skip_reason=f"Command not found: {command[0]}",
-            )
-        except subprocess.TimeoutExpired as exc:
-            return CommandResult(
-                command=command,
-                cwd=working_dir,
-                exit_code=124,
-                stdout=exc.stdout or "",
-                stderr=exc.stderr or "",
-                skipped=False,
-                skip_reason=f"Timed out after {timeout_seconds}s",
             )
 
