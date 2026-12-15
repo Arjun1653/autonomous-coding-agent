@@ -90,13 +90,16 @@ class AgentLoop:
         self.git_manager = self.git_manager or GitManager(self.project_root)
         self.auditor = self.auditor or AuditorNode(self.router.local_client, self.router.claude_client)
         if self.memory_store is None:
-            self.memory_store = ChromaStore(self.config.memory)
+            self.memory_store = ChromaStore(self.config.memory, self.project_root)
+        elif self.memory_store.project_root not in (None, self.project_root):
+            raise ValueError("Memory store belongs to a different project root")
         if self.context_injector is None:
             self.context_injector = ContextInjector(self.memory_store, top_k=self.config.memory.top_k)
         if self.preference_memory is None:
             self.preference_memory = PreferenceMemory(
                 store=self.memory_store,
                 extractor_client=self.router.local_client,
+                project=self.memory_store.project,
             )
 
     def run(self, user_input: str, changed_files: dict[str, str] | None = None) -> AgentLoopResult:

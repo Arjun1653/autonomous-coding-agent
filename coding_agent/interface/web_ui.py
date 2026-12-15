@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from coding_agent.config import AppSettings
+from coding_agent.memory.chroma_store import ChromaStore
 from coding_agent.orchestrator.graph import AgentLoop, AgentLoopResult
 from coding_agent.orchestrator.router import ModelRouter
 
@@ -227,6 +228,7 @@ def _make_app(config: AppSettings, project_root: Path):
 
     app = FastAPI(title="Autonomous Coding Agent", docs_url=None, redoc_url=None)
     health_router = ModelRouter(config)
+    memory_store = ChromaStore(config.memory, project_root)
 
     # task_id -> progress_queue; cleaned up after the stream closes
     _tasks: dict[str, queue.Queue] = {}
@@ -245,7 +247,7 @@ def _make_app(config: AppSettings, project_root: Path):
             # Fresh AgentLoop per request — avoids shared _failure_counts and
             # the logger monkey-patching race that occurred with a shared instance.
             try:
-                request_loop = AgentLoop(config=config, project_root=project_root)
+                request_loop = AgentLoop(config=config, project_root=project_root, memory_store=memory_store)
                 original_write = request_loop.logger.write_event
 
                 def emit_write(session_id, event_type, payload):

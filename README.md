@@ -18,7 +18,7 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **63 tests**
+- **66 tests**
 
 ---
 
@@ -276,7 +276,9 @@ Static analysis tools (ruff, mypy, bandit, semgrep for Python; eslint, tsc for J
 
 ## Memory System
 
-The agent maintains persistent memory across sessions using ChromaDB (local vector database). It never starts from scratch.
+The terminal and web UI use the resolved project folder to select a ChromaDB collection. Reopening the same folder with the same memory database restores its records. Two folders with the same name have separate collections. Moving a project to another path starts a fresh collection.
+
+Older installations keep their unscoped records in the `project_memory` collection. Those records have no reliable project assignment, so project sessions start with fresh memory after the upgrade. With the in-memory fallback, records last for the terminal session or the lifetime of the web app.
 
 | Memory Type | What is stored |
 |-------------|----------------|
@@ -370,7 +372,7 @@ If `python` is not on your PATH (Windows), use the full path:
 C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
 ```
 
-Expected: **63 passed**, with one existing collection warning.
+Expected with web test dependencies installed: **66 passed**, with one existing collection warning.
 
 ---
 
@@ -399,5 +401,4 @@ All 16 phases of the original SRS are implemented and tested.
 
 **Possible future extensions:**
 - Live settings panel in the web UI (adjust `max_iterations`, model routing per session)
-- Multi-project scoped memory (prevent preference bleed across projects)
 - Dependency CVE auditor before adding new packages

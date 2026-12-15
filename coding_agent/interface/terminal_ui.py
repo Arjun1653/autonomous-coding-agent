@@ -6,10 +6,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from coding_agent.config import AppSettings
-from coding_agent.memory.chroma_store import ChromaStore
-from coding_agent.memory.context_injector import ContextInjector
 from coding_agent.memory.decision_log import DecisionLog
-from coding_agent.memory.preferences import PreferenceMemory
 from coding_agent.memory.project_index import ProjectIndexer
 from coding_agent.nodes.planner import PlannerNode
 from coding_agent.nodes.reviewer import ReviewerNode
@@ -28,13 +25,11 @@ class TerminalUI:
         self.router = ModelRouter(config)
         self.intent_parser = IntentParser()
         self.project_indexer = ProjectIndexer(config.project_index)
-        self.memory_store = ChromaStore(config.memory)
-        self.context_injector = ContextInjector(self.memory_store, top_k=config.memory.top_k)
-        self.decision_log = DecisionLog(self.memory_store)
-        self.preference_memory = PreferenceMemory(
-            store=self.memory_store,
-            extractor_client=self.router.local_client,
-        )
+        self.loop = AgentLoop(config=config, project_root=self.project_root, router=self.router)
+        self.memory_store = self.loop.memory_store
+        self.context_injector = self.loop.context_injector
+        self.preference_memory = self.loop.preference_memory
+        self.decision_log = DecisionLog(self.memory_store, project=self.memory_store.project)
         self.planner = PlannerNode()
         self.tester = TesterNode(
             run_mutation=config.tools.mutation_testing,
@@ -42,14 +37,6 @@ class TerminalUI:
         )
         self.reviewer = ReviewerNode(config)
         self.docker = DockerSandbox(self.project_root)
-        self.loop = AgentLoop(
-            config=config,
-            project_root=self.project_root,
-            router=self.router,
-            memory_store=self.memory_store,
-            context_injector=self.context_injector,
-            preference_memory=self.preference_memory,
-        )
 
     def run(self) -> None:
         self.console.print(Panel.fit(

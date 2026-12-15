@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
 
 from coding_agent.config import AppConfig, AppSettings, MemoryConfig
 from coding_agent.memory.chroma_store import ChromaStore, MemoryRecord
@@ -209,3 +213,47 @@ def test_agent_loop_extracts_preferences_on_pass(tmp_path):
     # Memory should now contain preference records
     records = store.search("language Python")
     assert any("Python" in r.text for r in records)
+
+
+def test_persistent_collection_is_bound_to_the_resolved_project_root(tmp_path, monkeypatch):
+    class Client:
+        def get_or_create_collection(self, name):
+            return collections.setdefault(name, object())
+
+    collections = {}
+    monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace(PersistentClient=lambda path: Client()))
+    config = MemoryConfig(persist_dir=tmp_path / "shared-db")
+    legacy = ChromaStore(config)
+    first = ChromaStore(config, tmp_path / "first" / "app")
+    reopened = ChromaStore(config, tmp_path / "first" / "nested" / ".." / "app")
+    other = ChromaStore(config, tmp_path / "second" / "app")
+
+    assert legacy._collection is collections["project_memory"]
+    assert first._collection is reopened._collection
+    assert len({legacy._collection, first._collection, other._collection}) == 3
+
+
+def test_terminal_memory_and_prompt_context_are_project_scoped(tmp_path, monkeypatch):
+    from coding_agent.interface.terminal_ui import TerminalUI
+
+    monkeypatch.setitem(sys.modules, "chromadb", None)
+    config = AppSettings(memory=MemoryConfig(persist_dir=tmp_path / "shared-db"))
+    first = TerminalUI(config, tmp_path / "first" / "app")
+    other = TerminalUI(config, tmp_path / "second" / "app")
+    for ui, value in [(first, "one"), (other, "two")]:
+        ui.project_root.mkdir(parents=True)
+        (ui.project_root / "settings.py").write_text(f"def {value}():\n    return 1\n", encoding="utf-8")
+        index = ui.project_indexer.build(ui.project_root)
+        ui.memory_store.add_project_index(index)
+        ui.decision_log.record("settings backend", f"use backend {value}")
+        ui.preference_memory.store_bug("settings.py", "wrong default", f"use default {value}")
+
+    task = first.intent_parser.parse("update settings")
+    for ui, expected, foreign in [(first, "one", "two"), (other, "two", "one")]:
+        context = ui.loop.context_injector.build_context(task)
+        assert f"backend {expected}" in context and f"backend {foreign}" not in context
+        assert f"default {expected}" in context and f"default {foreign}" not in context
+        assert f"symbols {expected}" in context and f"symbols {foreign}" not in context
+        assert ui.preference_memory.project == ui.decision_log.project == ui.memory_store.project
+    with pytest.raises(ValueError, match="different project root"):
+        first.memory_store.add_project_index(other.project_indexer.build(other.project_root))

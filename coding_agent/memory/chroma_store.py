@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,9 +37,11 @@ class InMemoryStore:
 
 
 class ChromaStore:
-    def __init__(self, config: MemoryConfig) -> None:
+    def __init__(self, config: MemoryConfig, project_root: str | Path | None = None) -> None:
         self.config = config
         self.persist_dir = Path(config.persist_dir)
+        self.project_root = Path(project_root).resolve() if project_root is not None else None
+        self.project = os.path.normcase(str(self.project_root)) if self.project_root else "global"
         self.fallback = InMemoryStore()
         self._collection = None
         self._load_chroma_if_available()
@@ -47,6 +51,8 @@ class ChromaStore:
         return self._collection is not None
 
     def add_project_index(self, index: ProjectIndex) -> None:
+        if self.project_root is not None and index.root.resolve() != self.project_root:
+            raise ValueError("Project index belongs to a different project root")
         records = [
             MemoryRecord(
                 id=indexed_file.relative_path.as_posix(),
@@ -113,5 +119,9 @@ class ChromaStore:
 
         self.persist_dir.mkdir(parents=True, exist_ok=True)
         client = chromadb.PersistentClient(path=str(self.persist_dir))
-        self._collection = client.get_or_create_collection("project_memory")
+        collection_name = "project_memory"
+        if self.project_root is not None:
+            digest = hashlib.sha256(os.fsencode(self.project)).hexdigest()[:32]
+            collection_name = f"project_memory_{digest}"
+        self._collection = client.get_or_create_collection(collection_name)
 
