@@ -18,7 +18,7 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **66 tests**
+- **67 tests**
 
 ---
 
@@ -155,6 +155,8 @@ python main.py --interface web
 # Opens at http://localhost:7860
 ```
 
+Open **Settings** to set the maximum iterations and choose automatic routing, local Ollama, or Claude for code generation. **Apply** uses your choices for subsequent tasks in the current project and tab, including after a refresh. Choose **Use defaults** and then **Apply** to restore the server configuration. Review, audit, and fix escalation use their existing provider assignments.
+
 ### Full CLI reference
 
 ```
@@ -208,6 +210,7 @@ All behaviour is controlled through `config.yaml` — no code changes needed to 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `agent.max_iterations` | `10` | Max fix attempts before escalating to user |
+| `agent.generation_route` | `auto` | Default generation routing (`auto`, `ollama`, or `claude`) |
 | `agent.audit_clean_passes_required` | `2` | Consecutive clean scans to complete an audit |
 | `agent.repeated_fix_escalation_count` | `3` | Failures on the same issue before escalating to Claude |
 | `models.local_model` | `qwen2.5-coder:7b` | Ollama model name |
@@ -372,7 +375,7 @@ If `python` is not on your PATH (Windows), use the full path:
 C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
 ```
 
-Expected with web test dependencies installed: **66 passed**, with one existing collection warning.
+Expected with web test dependencies installed: **67 passed**, with one existing collection warning.
 
 ---
 
@@ -400,5 +403,4 @@ All 16 phases of the original SRS are implemented and tested.
 | 15 | argparse CLI, optional dependency groups, terminal docker/memory/reject/decide commands | Done |
 
 **Possible future extensions:**
-- Live settings panel in the web UI (adjust `max_iterations`, model routing per session)
 - Dependency CVE auditor before adding new packages

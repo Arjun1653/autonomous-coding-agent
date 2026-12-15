@@ -89,3 +89,50 @@ def test_web_tasks_share_fallback_memory_only_within_the_project(tmp_path, monke
         assert ask(first, "recall")["result"]["records"] == ["use sqlite"]
         with TestClient(web_ui._make_app(config, tmp_path / "b")) as other:
             assert ask(other, "recall")["result"]["records"] == []
+
+
+def test_web_settings_are_validated_and_applied_per_task(tmp_path, monkeypatch):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from coding_agent.interface import web_ui
+
+    monkeypatch.setitem(sys.modules, "chromadb", None)
+    config = AppSettings()
+    config.agent.max_iterations = 7
+
+    def run(loop, query):
+        result = {
+            "limit": loop.config.agent.max_iterations,
+            "simple": loop.router.route_for_prompt("write a function").provider,
+            "complex": loop.router.route_for_prompt("architecture").provider,
+        }
+        return SimpleNamespace(model_dump=lambda mode: result)
+
+    monkeypatch.setattr(web_ui.AgentLoop, "run", run)
+    with TestClient(web_ui._make_app(config, tmp_path)) as client:
+        assert 'required value="7"' in client.get("/").text
+        requests = [
+            ({"settings": {"max_iterations": 2, "generation_route": "ollama"}}, (2, "ollama", "ollama")),
+            ({"settings": {"generation_route": "claude"}}, (7, "claude", "claude")),
+            ({}, (7, "ollama", "claude")),
+        ]
+        tasks = []
+        for overrides, expected in requests:
+            response = client.post("/tasks", json={"query": "task", **overrides})
+            response.raise_for_status()
+            tasks.append((response.json()["task_id"], expected))
+        for task_id, expected in tasks:
+            lines = client.get("/stream/" + task_id).text.splitlines()
+            data = next(json.loads(line[6:]) for line in lines if line.startswith("data: "))
+            result = data["result"]
+            assert (result["limit"], result["simple"], result["complex"]) == expected
+
+        for invalid in [{"max_iterations": 0}, {"max_iterations": True}, {"generation_route": "unknown"},
+                        {"ollama_base_url": "unexpected"}]:
+            assert client.post("/tasks", json={"query": "task", "settings": invalid}).status_code == 422
+    assert config.agent.max_iterations == 7 and config.agent.generation_route == "auto"

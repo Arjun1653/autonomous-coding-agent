@@ -9,10 +9,19 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from coding_agent.config import AppSettings
+from pydantic import BaseModel, ConfigDict, Field
+
+from coding_agent.config import AppSettings, GenerationRoute
 from coding_agent.memory.chroma_store import ChromaStore
 from coding_agent.orchestrator.graph import AgentLoop, AgentLoopResult
 from coding_agent.orchestrator.router import ModelRouter
+
+
+class SessionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_iterations: int | None = Field(default=None, ge=1, strict=True)
+    generation_route: GenerationRoute | None = None
+
 
 _CHAT_HTML = """\
 <!doctype html>
@@ -62,6 +71,21 @@ _CHAT_HTML = """\
            padding:10px 20px; font-weight:600; cursor:pointer; font-size:.9rem; }
   button:hover { opacity:.88; }
   button:disabled { opacity:.4; cursor:not-allowed; }
+  .secondary { background:transparent; color:var(--text); border:1px solid var(--border); }
+  #settings-open { margin-left:auto; padding:6px 12px; }
+  #settings-dialog { margin:auto; width:min(390px, calc(100% - 24px)); padding:24px;
+                     border:1px solid var(--border); border-radius:12px;
+                     background:var(--surface); color:var(--text); }
+  #settings-dialog::backdrop { background:rgba(0,0,0,.62); }
+  #settings-form { display:grid; gap:16px; }
+  #settings-form h2 { font-size:1.15rem; }
+  #settings-form p { color:var(--sub); font-size:.85rem; line-height:1.5; }
+  #settings-form label { display:grid; gap:6px; font-size:.9rem; }
+  #settings-form input, #settings-form select { padding:9px; font:inherit; color:var(--text);
+      background:var(--bg); border:1px solid var(--border); border-radius:6px; color-scheme:dark; }
+  .settings-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+  .settings-actions button { padding:8px 12px; }
+  #settings-reset { margin-right:auto; padding-left:0; background:none; color:var(--accent); }
   #diff-panel { display:none; position:fixed; top:0; right:0; width:480px; height:100vh;
                 background:var(--surface); border-left:1px solid var(--border);
                 z-index:100; flex-direction:column; }
@@ -78,7 +102,29 @@ _CHAT_HTML = """\
   <div id="status-dot"></div>
   <h1>Autonomous Coding Agent</h1>
   <span id="status-text" style="color:var(--sub);font-size:.85rem;">Ready</span>
+  <button id="settings-open" class="secondary" aria-haspopup="dialog">Settings</button>
 </header>
+<dialog id="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-scope">
+  <form id="settings-form">
+    <h2 id="settings-title">Session settings</h2>
+    <p id="settings-scope">Applies to new tasks in this tab.</p>
+    <label>Maximum iterations
+      <input id="settings-iterations" type="number" min="1" max="9007199254740991" step="1" required value="__MAX_ITERATIONS__">
+    </label>
+    <label>Code generation model
+      <select id="settings-route" data-default="__GENERATION_ROUTE__">
+        <option value="auto">Automatic routing</option>
+        <option value="ollama">Ollama (local)</option>
+        <option value="claude">Claude</option>
+      </select>
+    </label>
+    <div class="settings-actions">
+      <button type="button" id="settings-reset">Use defaults</button>
+      <button type="button" id="settings-cancel" class="secondary">Cancel</button>
+      <button type="submit">Apply</button>
+    </div>
+  </form>
+</dialog>
 <div id="chat"></div>
 <div id="input-area">
   <textarea id="msg-input" rows="2" placeholder="Type a task or question… (Enter to send, Shift+Enter for newline)"></textarea>
@@ -101,6 +147,41 @@ const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 
 let currentEventSource = null;
+
+const settingsDialog = document.getElementById('settings-dialog');
+const iterationsInput = document.getElementById('settings-iterations');
+const routeInput = document.getElementById('settings-route');
+const storageKey = 'agent-session-settings:__PROJECT_KEY__';
+let settings = {};
+try {
+  const saved = JSON.parse(sessionStorage.getItem(storageKey)) || {};
+  if (Number.isSafeInteger(saved.max_iterations) && saved.max_iterations >= 1)
+    settings.max_iterations = saved.max_iterations;
+  if (Array.from(routeInput.options).some(option => option.value === saved.generation_route))
+    settings.generation_route = saved.generation_route;
+} catch { /* Tab settings still work when browser storage is unavailable. */ }
+
+function fillSettings(values) {
+  iterationsInput.value = values.max_iterations ?? iterationsInput.defaultValue;
+  routeInput.value = values.generation_route ?? routeInput.dataset.default;
+}
+
+document.getElementById('settings-open').onclick = () => {
+  fillSettings(settings);
+  settingsDialog.showModal();
+};
+document.getElementById('settings-reset').onclick = () => fillSettings({});
+document.getElementById('settings-cancel').onclick = () => settingsDialog.close();
+document.getElementById('settings-form').onsubmit = event => {
+  event.preventDefault();
+  settings = {};
+  if (iterationsInput.valueAsNumber !== Number(iterationsInput.defaultValue))
+    settings.max_iterations = iterationsInput.valueAsNumber;
+  if (routeInput.value !== routeInput.dataset.default)
+    settings.generation_route = routeInput.value;
+  try { sessionStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
+  settingsDialog.close();
+};
 
 function setStatus(busy, text) {
   statusDot.className = busy ? 'busy' : '';
@@ -155,7 +236,7 @@ function sendMessage() {
   fetch('/tasks', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({query: text})
+    body: JSON.stringify({query: text, settings})
   }).then(r => {
     if (!r.ok) return r.text().then(t => Promise.reject(new Error(r.status + ': ' + t)));
     return r.json();
@@ -229,16 +310,24 @@ def _make_app(config: AppSettings, project_root: Path):
     app = FastAPI(title="Autonomous Coding Agent", docs_url=None, redoc_url=None)
     health_router = ModelRouter(config)
     memory_store = ChromaStore(config.memory, project_root)
+    project_key = uuid.uuid5(uuid.NAMESPACE_URL, memory_store.project).hex
 
     # task_id -> progress_queue; cleaned up after the stream closes
     _tasks: dict[str, queue.Queue] = {}
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
-        return _CHAT_HTML
+        return (
+            _CHAT_HTML.replace("__MAX_ITERATIONS__", str(config.agent.max_iterations))
+            .replace("__GENERATION_ROUTE__", config.agent.generation_route)
+            .replace("__PROJECT_KEY__", project_key)
+        )
 
     @app.post("/tasks")
-    async def create_task(query: str = Body(default="", embed=True)):
+    async def create_task(query: str = Body(default=""), settings: SessionSettings | None = Body(default=None)):
+        task_config = config.model_copy(deep=True)
+        if settings is not None:
+            task_config.agent = task_config.agent.model_copy(update=settings.model_dump(exclude_none=True))
         task_id = uuid.uuid4().hex
         progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         _tasks[task_id] = progress_queue
@@ -247,7 +336,7 @@ def _make_app(config: AppSettings, project_root: Path):
             # Fresh AgentLoop per request — avoids shared _failure_counts and
             # the logger monkey-patching race that occurred with a shared instance.
             try:
-                request_loop = AgentLoop(config=config, project_root=project_root, memory_store=memory_store)
+                request_loop = AgentLoop(config=task_config, project_root=project_root, memory_store=memory_store)
                 original_write = request_loop.logger.write_event
 
                 def emit_write(session_id, event_type, payload):

@@ -14,6 +14,7 @@ models:
 
 agent:
   max_iterations: 10
+  generation_route: auto
   repeated_fix_escalation_count: 3
   audit_clean_passes_required: 2
 

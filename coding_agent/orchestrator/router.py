@@ -22,6 +22,10 @@ class ModelRouter:
         self.claude_client = claude_client or ClaudeClient(config.models)
 
     def route_for_prompt(self, prompt: str) -> ModelClient:
+        if self.config.agent.generation_route == "ollama":
+            return self.local_client
+        if self.config.agent.generation_route == "claude":
+            return self.claude_client
         # Strip file references so e.g. "MATRIMONY_AUDIT.md" doesn't match "audit"
         clean = _PATH_RE.sub(" ", prompt).lower()
         complex_markers = (
