@@ -305,6 +305,7 @@ def _event_to_message(event_type: str, payload: dict) -> str | None:
         "fix_attempted": lambda p: f"Fix attempt {p.get('iteration', '')} via {p.get('provider', '')} (escalated={p.get('escalated')})",
         "patch_applied": lambda p: f"Patch applied: {p.get('summary', '')}",
         "patch_rejected": lambda p: f"Patch rejected at iteration {p.get('iteration', '')}: {p.get('reason', '')}",
+        "audit_scanned": lambda p: f"Audit scan {p['iteration']}: {p['issues_remaining']} open, {p['clean_passes']} consecutive clean",
         "audit_completed": lambda p: f"Audit: {p.get('files_scanned', 0)} files, {p.get('issues_found', 0)} issues found",
         "preferences_extracted": lambda p: f"Preferences extracted: {', '.join(p.get('keys', []))}",
         "git_commit_attempted": lambda p: None,

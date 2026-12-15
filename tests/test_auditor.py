@@ -1,10 +1,27 @@
-from coding_agent.config import AppConfig, AppSettings, ProjectIndexConfig
+import json
+
+import pytest
+
+from coding_agent.config import AgentConfig, AppConfig, AppSettings, ProjectIndexConfig
 from coding_agent.memory.project_index import ProjectIndexer
 from coding_agent.nodes.auditor import AuditorNode
 from coding_agent.nodes.reviewer import ReviewSeverity
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
 from coding_agent.orchestrator.graph import AgentLoop
 from coding_agent.tools.model_clients import HealthCheck, ModelResponse
+
+
+CLEAN = '{"passed": true, "summary": "clean", "findings": []}'
+BUG = json.dumps({
+    "passed": False, "summary": "Incorrect addition",
+    "findings": [{"file": "app.py", "location": "add", "issue": "Addition subtracts.",
+                  "recommendation": "Return the sum."}],
+})
+FIX = json.dumps({
+    "summary": "Correct addition",
+    "operations": [{"operation": "replace", "path": "app.py",
+                    "content": "def add(a, b):\n    return a + b\n"}],
+})
 
 
 class FakeClient:
@@ -30,7 +47,7 @@ class FakeRouter:
             "qwen-test",
             ['{"passed": true, "summary": "clean", "findings": []}'],
         )
-        self.claude_client = FakeClient("claude", "claude-test", ["cross-file clean"])
+        self.claude_client = FakeClient("claude", "claude-test", [CLEAN])
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
         return ModelResponse(provider="ollama", model="qwen-test", content="generated")
@@ -79,7 +96,7 @@ def test_auditor_parses_findings_and_writes_markdown(tmp_path):
             """
         ],
     )
-    cross = FakeClient("claude", "claude-test", ["No cross-file issues."])
+    cross = FakeClient("claude", "claude-test", [CLEAN])
 
     auditor = AuditorNode(local, cross)
     report = auditor.run(index)
@@ -101,7 +118,7 @@ def test_auditor_uses_dependency_order(tmp_path):
         "qwen-test",
         ['{"passed": true, "summary": "clean", "findings": []}'],
     )
-    cross = FakeClient("claude", "claude-test", ["No cross-file issues."])
+    cross = FakeClient("claude", "claude-test", [CLEAN])
 
     AuditorNode(local, cross).run(index)
 
@@ -127,4 +144,109 @@ def test_agent_loop_full_audit_writes_audit_report(tmp_path):
     assert result.audit_report is not None
     assert result.audit_report_path is not None
     assert result.audit_report_path.exists()
+    assert result.status == "passed"
+    assert result.iterations == result.audit_report.clean_passes == 2
+    assert result.delivery.changed_files == result.fix_attempts == []
+
+
+def audit_loop(tmp_path, scans, fix, limit):
+    (tmp_path / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    config = AppSettings(
+        app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"),
+        agent=AgentConfig(max_iterations=limit),
+        project_index=ProjectIndexConfig(include_extensions=[".py"]),
+    )
+    router = FakeRouter()
+    router.local_client.responses = [fix]
+    auditor = AuditorNode(FakeClient("ollama", "scanner", scans), router.claude_client)
+    return AgentLoop(config=config, project_root=tmp_path, router=router, auditor=auditor,
+                     tester=PassingTester(), reviewer=PassingReviewer())
+
+
+def test_audit_fixes_real_file_then_confirms_with_two_full_scans(tmp_path):
+    loop = audit_loop(tmp_path, [BUG, CLEAN, CLEAN], FIX, 3)
+    result = loop.run("debug this")
+
+    assert "Addition subtracts." in loop.router.local_client.calls[0]
+    assert "return a - b" in loop.router.local_client.calls[0]
+    assert result.fix_attempts == [FIX]
+    assert result.delivery.changed_files == ["app.py"]
+    assert "return a + b" in (tmp_path / "app.py").read_text()
+    scans = loop.auditor.local_client.calls
+    assert len(scans) == 3
+    assert "return a - b" in scans[0]
+    assert all("return a + b" in prompt for prompt in scans[1:])
+    assert result.status == "passed"
+    assert result.audit_report.clean_passes == 2
+    assert (result.audit_report.issues_found, result.audit_report.issues_fixed,
+            result.audit_report.issues_remaining) == (1, 1, 0)
+    assert "Addition subtracts." in result.audit_report_path.read_text()
+
+
+@pytest.mark.parametrize("patch", [FIX, "malformed patch"])
+def test_audit_at_cap_returns_open_finding_even_if_verification_passes(tmp_path, patch):
+    loop = audit_loop(tmp_path, [BUG], patch, 2)
+    result = loop.run("debug this")
+
+    assert result.status == result.delivery.status == "failed"
+    assert result.verification.passed and result.review_report.passed
+    assert result.iterations == 2 and result.fix_attempts == [patch]
+    assert result.git_events == []
+    assert result.audit_report.issues_remaining == 1 and result.audit_report.issues_fixed == 0
+    assert "Addition subtracts." in result.unresolved_report
+    assert "Issues remaining: 1" in result.audit_report_path.read_text()
+
+
+def test_audit_restarts_clean_streak_when_cross_file_finding_appears(tmp_path):
+    loop = audit_loop(tmp_path, [CLEAN], FIX, 3)
+    loop.auditor.cross_file_client.responses = [CLEAN, BUG, CLEAN]
+    result = loop.run("debug this")
+
+    assert result.fix_attempts == [FIX]
+    assert result.status == "failed"
+    assert result.audit_report.issues_remaining == 0
+    assert not result.audit_report.passed
+    assert "1/2 consecutive clean scans" in result.unresolved_report
+
+
+def test_incomplete_rescan_preserves_last_known_finding(tmp_path):
+    loop = audit_loop(tmp_path, [BUG, "invalid JSON"], FIX, 3)
+    result = loop.run("debug this")
+
+    assert result.fix_attempts == [FIX]
+    assert result.status == "failed"
+    assert result.audit_report.issues_remaining == 1
+    assert result.audit_report.clean_passes == result.audit_report.issues_fixed == 0
+    assert "Addition subtracts." in result.unresolved_report
+    assert "invalid JSON" in result.unresolved_report
+
+
+def test_audit_rescans_files_created_by_the_patch(tmp_path):
+    patch = json.loads(FIX)
+    patch["operations"].append({"operation": "create", "path": "helper.py", "content": "VALUE = 2\n"})
+    loop = audit_loop(tmp_path, [BUG, CLEAN], json.dumps(patch), 3)
+    result = loop.run("debug this")
+
+    assert result.status == "passed"
+    assert result.audit_report.files_scanned == 2
+    assert sum("Audit file: helper.py" in prompt for prompt in loop.auditor.local_client.calls) == 2
+
+
+def test_clean_audit_still_requires_passing_verification(tmp_path):
+    loop = audit_loop(tmp_path, [CLEAN], FIX, 1)
+    loop.config.agent.audit_clean_passes_required = 1
+
+    class FailingTester:
+        def run(self, project_root):
+            return VerificationSummary(tests=[
+                CheckSummary(name="pytest", passed=False, skipped=False, detail="addition test failed")
+            ])
+
+    loop.tester = FailingTester()
+    result = loop.run("debug this")
+
+    assert result.status == "failed"
+    assert result.audit_report.clean_passes == 1
+    assert result.fix_attempts == result.git_events == []
+    assert "addition test failed" in result.audit_report_path.read_text()
 

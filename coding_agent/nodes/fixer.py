@@ -26,14 +26,17 @@ class FixerNode:
         review_report: ReviewReport,
         attempt: int,
         escalate: bool = False,
+        audit_context: str = "",
     ) -> FixResult:
         client = self.escalation_client if escalate else self.local_client
         prompt = self._build_prompt(task, verification, review_report, attempt)
+        if audit_context:
+            prompt = f"{audit_context}\n\n{prompt}"
         response = client.generate(
             prompt,
             system_prompt=(
                 "You are the targeted fixer node for a local coding agent. "
-                "Return a concise fix plan and avoid unrelated rewrites."
+                "Return only a targeted structured JSON patch and avoid unrelated rewrites."
             ),
         )
         return FixResult(response=response, repeated_failure_key=self._failure_key(verification, review_report))

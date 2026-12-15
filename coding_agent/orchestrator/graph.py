@@ -10,14 +10,14 @@ from coding_agent.config import AppSettings
 from coding_agent.memory.chroma_store import ChromaStore
 from coding_agent.memory.context_injector import ContextInjector
 from coding_agent.memory.preferences import PreferenceMemory
-from coding_agent.memory.project_index import ProjectIndexer
-from coding_agent.nodes.auditor import AuditReport, AuditorNode
+from coding_agent.memory.project_index import ProjectIndex, ProjectIndexer
+from coding_agent.nodes.auditor import AuditHistory, AuditReport, AuditorNode
 from coding_agent.nodes.deliverer import DelivererNode, DeliverySummary
-from coding_agent.nodes.fixer import FixerNode
+from coding_agent.nodes.fixer import FixerNode, FixResult
 from coding_agent.nodes.generator import GeneratorNode
 from coding_agent.nodes.parser import ParserNode
 from coding_agent.nodes.planner import ExecutionPlan, PlannerNode
-from coding_agent.nodes.reviewer import ReviewReport, ReviewerNode
+from coding_agent.nodes.reviewer import ReviewReport, ReviewerNode, ReviewSeverity
 from coding_agent.nodes.tester import TesterNode, VerificationSummary
 from coding_agent.orchestrator.iteration_logger import IterationLogger
 from coding_agent.orchestrator.router import ModelRouter
@@ -114,24 +114,11 @@ class AgentLoop:
                 {"files": len(project_index.files), "languages": project_index.languages},
             )
 
-        audit_report = None
-        audit_report_path = None
-        if task.mode == OperatingMode.FULL_AUDIT and project_index is not None:
-            audit_report = self.auditor.run(project_index)
-            audit_report_path = self.auditor.write_report(audit_report, self.config.app.output_dir)
-            self.logger.write_event(
-                session_id,
-                "audit_completed",
-                {
-                    "files_scanned": audit_report.files_scanned,
-                    "issues_found": audit_report.issues_found,
-                    "issues_remaining": audit_report.issues_remaining,
-                    "report_path": str(audit_report_path),
-                },
-            )
-
         plan = self.planner.run(task, project_index=project_index)
         self.logger.write_event(session_id, "plan_created", plan.model_dump(mode="json"))
+
+        if task.mode == OperatingMode.FULL_AUDIT:
+            return self._run_audit(session_id, task, plan, project_index, dict(changed_files or {}))
 
         memory_context = self.context_injector.build_context(task) if self.context_injector else ""
         if memory_context:
@@ -157,7 +144,6 @@ class AgentLoop:
         effective_changed_files = changed_files or {"generated_plan.txt": generation.response.content}
         fix_attempts: list[str] = []
         patch_events: list[str] = []
-        git_events: list[str] = []
 
         # Apply the generator's output as an initial patch if it is valid JSON
         try:
@@ -176,21 +162,7 @@ class AgentLoop:
         except StructuredPatchError:
             pass  # generator produced a plan, not a patch — fixer loop will write the code
 
-        verification = self.tester.run(self.project_root)
-        review_report = self.reviewer.run(
-            task,
-            changed_files=effective_changed_files,
-            test_output=self._verification_text(verification, "tests"),
-            static_analysis_output=self._verification_text(verification, "static_analysis"),
-        )
-        self.logger.write_event(
-            session_id,
-            "verification_completed",
-            {
-                "checks_passed": verification.passed,
-                "review_passed": review_report.passed,
-            },
-        )
+        verification, review_report = self._verify(session_id, task, effective_changed_files, 1)
 
         iterations = 1
         while (
@@ -201,65 +173,17 @@ class AgentLoop:
             self._failure_counts[failure_key] = self._failure_counts.get(failure_key, 0) + 1
             escalate = self._failure_counts[failure_key] >= self.config.agent.repeated_fix_escalation_count
             fix = self.fixer.run(task, verification, review_report, iterations, escalate=escalate)
-            fix_attempts.append(fix.response.content)
-            self.logger.write_event(
-                session_id,
-                "fix_attempted",
-                {
-                    "iteration": iterations,
-                    "provider": fix.response.provider,
-                    "model": fix.response.model,
-                    "escalated": escalate,
-                    "failure_key": fix.repeated_failure_key,
-                    "content": fix.response.content,
-                },
+            patch_files = {}
+            patch_applied = self._apply_fix(
+                session_id, iterations, fix, failure_key, escalate, fix_attempts, patch_events, patch_files
             )
-            patch_applied = False
-            try:
-                patch_result = self.patch_applier.parse_preview_apply(fix.response.content)
-                patch_applied = True
-                patch_events.extend(patch_result.changes)
-                effective_changed_files = self.patch_applier.collect_changed_files(patch_result)
-                self.logger.write_event(
-                    session_id,
-                    "patch_applied",
-                    {
-                        "summary": patch_result.summary,
-                        "changes": patch_result.changes,
-                        "previews": [preview.model_dump(mode="json") for preview in patch_result.previews],
-                    },
-                )
-            except StructuredPatchError as exc:
-                patch_events.append(f"Patch rejected: {exc}")
-                self.logger.write_event(
-                    session_id,
-                    "patch_rejected",
-                    {
-                        "iteration": iterations,
-                        "reason": str(exc),
-                    },
-                )
-
+            if patch_applied:
+                effective_changed_files = patch_files
             iterations += 1
             if not patch_applied:
                 continue
 
-            verification = self.tester.run(self.project_root)
-            review_report = self.reviewer.run(
-                task,
-                changed_files=effective_changed_files,
-                test_output=self._verification_text(verification, "tests"),
-                static_analysis_output=self._verification_text(verification, "static_analysis"),
-            )
-            self.logger.write_event(
-                session_id,
-                "verification_completed",
-                {
-                    "iteration": iterations,
-                    "checks_passed": verification.passed,
-                    "review_passed": review_report.passed,
-                },
-            )
+            verification, review_report = self._verify(session_id, task, effective_changed_files, iterations)
 
         unresolved_report = None
         if not verification.passed or not review_report.passed:
@@ -273,10 +197,163 @@ class AgentLoop:
             review_report=review_report,
             changed_files=list(effective_changed_files),
         )
+        git_events = self._finish_delivery(session_id, task, delivery, generation.response.content)
+
+        return AgentLoopResult(
+            session_id=session_id,
+            task=task,
+            plan=plan,
+            status=delivery.status,
+            iterations=iterations,
+            generation=generation.response.content,
+            verification=verification,
+            review_report=review_report,
+            delivery=delivery,
+            fix_attempts=fix_attempts,
+            patch_events=patch_events,
+            git_events=git_events,
+            unresolved_report=unresolved_report,
+            log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
+        )
+
+    def _run_audit(
+        self, session_id: str, task: TaskSpec, plan: ExecutionPlan, index: ProjectIndex,
+        changed_files: dict[str, str],
+    ) -> AgentLoopResult:
+        history = AuditHistory()
+        required = self.config.agent.audit_clean_passes_required
+        limit = self.config.agent.max_iterations
+        fix_attempts: list[str] = []
+        patch_events: list[str] = []
+        failure_counts: dict[str, int] = {}
+        for iteration in range(1, limit + 1):
+            if iteration > 1:
+                index = self.indexer.build(self.project_root)
+            report = self.auditor.run(index)
+            history.record_scan(report)
+            self.logger.write_event(session_id, "audit_scanned", {
+                "iteration": iteration, "files_scanned": report.files_scanned,
+                "issues_remaining": report.issues_remaining, "clean_passes": report.clean_passes,
+            })
+            verification, review = self._verify(
+                session_id, task, changed_files, iteration, audit_summary=self.auditor.to_markdown(report)
+            )
+            checks_passed = verification.passed and review.passed
+            if (checks_passed and report.clean_passes >= required) or iteration == limit:
+                break
+            if not report.complete:
+                continue
+            if report.passed and checks_passed:
+                continue  # Confirm with another full scan of the same workspace.
+
+            audit_context = self._audit_fix_context(report, index)
+            failure_key = repr(sorted(history.outstanding)) + self.fixer._failure_key(verification, review)
+            failure_counts[failure_key] = failure_counts.get(failure_key, 0) + 1
+            escalate = failure_counts[failure_key] >= self.config.agent.repeated_fix_escalation_count
+            fix = self.fixer.run(task, verification, review, iteration, escalate=escalate,
+                                 audit_context=audit_context)
+            if self._apply_fix(session_id, iteration, fix, failure_key, escalate,
+                               fix_attempts, patch_events, changed_files):
+                history.clean_passes = 0
+
+        delivery = self.deliverer.run(task, iteration, verification, review, list(changed_files))
+        progress = f"Audit recorded {report.clean_passes}/{required} consecutive clean scans."
+        delivery.notes.append(progress)
+        if report.clean_passes < required:
+            delivery.status = "failed"
+        unresolved = None
+        if delivery.status == "failed":
+            details = [progress, *(f"{f.file} ({f.location}): {f.issue}" for f in history.outstanding.values())]
+            details.extend(f"{r.file}: {r.summary}" for r in report.results if not r.complete)
+            if not report.files_scanned:
+                details.append("No project files were scanned.")
+            unresolved = " ".join([self._unresolved_report(iteration, verification, review), *details])
+            self.logger.write_event(session_id, "unresolved", {"report": unresolved})
+        report.delivery_status = delivery.status
+        report.stop_reason = unresolved
+        path = self.auditor.write_report(report, self.config.app.output_dir)
+        self.logger.write_event(session_id, "audit_completed", {
+            "files_scanned": report.files_scanned, "issues_found": report.issues_found,
+            "issues_remaining": report.issues_remaining, "clean_passes": report.clean_passes,
+            "report_path": str(path),
+        })
+        summary = self.auditor.to_markdown(report)
+        git_events = self._finish_delivery(session_id, task, delivery, summary)
+        return AgentLoopResult(
+            session_id=session_id, task=task, plan=plan, status=delivery.status,
+            iterations=iteration, generation=summary, verification=verification,
+            review_report=review, delivery=delivery, fix_attempts=fix_attempts,
+            patch_events=patch_events, git_events=git_events, unresolved_report=unresolved,
+            audit_report=report, audit_report_path=path,
+            log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
+        )
+
+    def _audit_fix_context(self, report: AuditReport, index: ProjectIndex) -> str:
+        # File results already follow dependency order. Stable sorting preserves ties.
+        severity = list(ReviewSeverity)
+        findings = sorted(report.findings, key=lambda f: severity.index(f.severity), reverse=True)
+        lines = ["Address the following audit findings in order using a targeted patch."]
+        for finding in findings:
+            lines.append(f"{finding.severity.value} {finding.file} ({finding.location}): "
+                         f"{finding.issue} Recommended fix: {finding.recommendation}")
+        indexed = {item.relative_path.as_posix() for item in index.files}
+        for name in dict.fromkeys(f.file for f in findings):
+            if name in indexed:
+                lines.append(f"Current {name}:\n{self.patch_applier.editor.read_text(name)}")
+        return "\n".join(lines)
+
+    def _apply_fix(
+        self, session_id: str, iterations: int, fix: FixResult, failure_key: str, escalate: bool,
+        fix_attempts: list[str], patch_events: list[str], changed_files: dict[str, str],
+    ) -> bool:
+        fix_attempts.append(fix.response.content)
+        self.logger.write_event(
+            session_id,
+            "fix_attempted",
+            {
+                "iteration": iterations,
+                "provider": fix.response.provider,
+                "model": fix.response.model,
+                "escalated": escalate,
+                "failure_key": failure_key,
+                "content": fix.response.content,
+            },
+        )
+        patch_applied = False
+        try:
+            patch_result = self.patch_applier.parse_preview_apply(fix.response.content)
+            patch_applied = True
+            patch_events.extend(patch_result.changes)
+            changed_files.update(self.patch_applier.collect_changed_files(patch_result))
+            self.logger.write_event(
+                session_id,
+                "patch_applied",
+                {
+                    "summary": patch_result.summary,
+                    "changes": patch_result.changes,
+                    "previews": [preview.model_dump(mode="json") for preview in patch_result.previews],
+                },
+            )
+        except StructuredPatchError as exc:
+            patch_events.append(f"Patch rejected: {exc}")
+            self.logger.write_event(
+                session_id,
+                "patch_rejected",
+                {
+                    "iteration": iterations,
+                    "reason": str(exc),
+                },
+            )
+        return patch_applied
+
+    def _finish_delivery(
+        self, session_id: str, task: TaskSpec, delivery: DeliverySummary, generation: str
+    ) -> list[str]:
+        git_events: list[str] = []
         if delivery.status == "passed" and self.preference_memory:
             extracted = self.preference_memory.extract_and_store(
                 task_summary=task.summary,
-                generation=generation.response.content,
+                generation=generation,
                 delivery_status=delivery.status,
             )
             if extracted:
@@ -296,25 +373,32 @@ class AgentLoop:
             ]
             self.logger.write_event(session_id, "git_commit_attempted", {"events": git_events})
         self.logger.write_event(session_id, "delivery_created", delivery.model_dump(mode="json"))
+        return git_events
 
-        return AgentLoopResult(
-            session_id=session_id,
-            task=task,
-            plan=plan,
-            status=delivery.status,
-            iterations=iterations,
-            generation=generation.response.content,
-            verification=verification,
-            review_report=review_report,
-            delivery=delivery,
-            fix_attempts=fix_attempts,
-            patch_events=patch_events,
-            git_events=git_events,
-            unresolved_report=unresolved_report,
-            audit_report=audit_report,
-            audit_report_path=audit_report_path,
-            log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
+    def _verify(
+        self, session_id: str, task: TaskSpec, changed_files: dict[str, str], iteration: int,
+        audit_summary: str = "",
+    ) -> tuple[VerificationSummary, ReviewReport]:
+        verification = self.tester.run(self.project_root)
+        analysis = self._verification_text(verification, "static_analysis")
+        if audit_summary:
+            analysis += f"\n\nCurrent whole-project scan:\n{audit_summary}"
+        review_report = self.reviewer.run(
+            task,
+            changed_files=changed_files,
+            test_output=self._verification_text(verification, "tests"),
+            static_analysis_output=analysis,
         )
+        self.logger.write_event(
+            session_id,
+            "verification_completed",
+            {
+                "iteration": iteration,
+                "checks_passed": verification.passed,
+                "review_passed": review_report.passed,
+            },
+        )
+        return verification, review_report
 
     def _verification_text(self, verification: VerificationSummary, section: str) -> str:
         checks = verification.tests if section == "tests" else verification.static_analysis

@@ -18,7 +18,7 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **56 tests, zero failures**
+- **63 tests**
 
 ---
 
@@ -237,7 +237,7 @@ Fixes a specific bug you describe. Reproduces the failure in the Docker sandbox,
 ### Full Audit
 Triggered by: `debug this` / `find all bugs` / `audit this` / `check everything`.
 
-The agent does not wait to be shown a bug — it hunts. Files are audited in dependency order (leaf modules first). After generating a Markdown report of all findings, it loops: fix → re-scan → fix → re-scan, until two consecutive full scans return zero findings.
+In the terminal, run `loop debug this`. In the web UI, enter `debug this`. Each scan reviews indexed files and cross-file interactions. Findings drive targeted patches, followed by a fresh index and scan. Delivery requires passing checks, review, and two consecutive clean scans by default. The final Markdown report records resolved findings and anything still open at the iteration limit.
 
 **Sample audit report:**
 ```
@@ -353,7 +353,7 @@ autonomous-coding-agent/
 ├── sandbox/
 │   └── Dockerfile                   Python 3.11-slim, non-root agent user
 │
-└── tests/                           56 tests — run with pytest
+└── tests/                           Test suite — run with pytest
 ```
 
 ---
@@ -370,7 +370,7 @@ If `python` is not on your PATH (Windows), use the full path:
 C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
 ```
 
-Expected: **56 passed, 0 failed** in approximately 2.8 seconds.
+Expected: **63 passed**, with one existing collection warning.
 
 ---
 
@@ -398,7 +398,6 @@ All 16 phases of the original SRS are implemented and tested.
 | 15 | argparse CLI, optional dependency groups, terminal docker/memory/reject/decide commands | Done |
 
 **Possible future extensions:**
-- Audit-wide fix batching with re-scan until two clean passes (audit currently reports; does not auto-fix)
 - Live settings panel in the web UI (adjust `max_iterations`, model routing per session)
 - Multi-project scoped memory (prevent preference bleed across projects)
 - Dependency CVE auditor before adding new packages

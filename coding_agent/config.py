@@ -24,9 +24,9 @@ class ModelConfig(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    max_iterations: int = 10
+    max_iterations: int = Field(default=10, ge=1)
     repeated_fix_escalation_count: int = 3
-    audit_clean_passes_required: int = 2
+    audit_clean_passes_required: int = Field(default=2, ge=1)
 
 
 class MemoryConfig(BaseModel):
