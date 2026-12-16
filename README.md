@@ -9,23 +9,23 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 ## Features
 
 - **4 operating modes** — auto-detected from plain English: Greenfield, Feature, Targeted Debug, Full Codebase Audit
-- **4-pass verification engine** — Requirements → Logic → Security (Claude) → Performance (Claude)
+- **4-pass verification engine** — Requirements → Logic → Security → Performance
 - **Self-healing loop** — writes, tests, reviews, patches, and retries autonomously up to `max_iterations`
 - **Full codebase audit** — "debug this" triggers a whole-project scan ordered by dependency graph, repeating until two consecutive clean passes
 - **Persistent memory** — ChromaDB-backed preferences, decision log, rejection history, and bug history across sessions
-- **Hybrid AI** — Claude handles architecture, security, and hard bugs; Qwen runs the fast iterative loop locally (no data leaves your machine)
+- **Workspace chat** — inspect files, search project memory and ask follow-up questions across model switches
 - **Docker sandbox** — generated code runs in an isolated container; host filesystem is never touched
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **82 tests**
+- **93 tests**
 
 ---
 
 ## How It Works
 
 ```
-User Input (plain English)
+Editing task (terminal loop or web submission, automatic route)
          │
          ▼
    Intent Parser ──── auto-detects operating mode
@@ -60,15 +60,15 @@ User Input (plain English)
 
 ### Model Routing
 
-| Task | Model | Reason |
-|------|-------|--------|
-| Architecture & design decisions | Claude | Complex reasoning |
-| Security review (Pass 3) | Claude | Broad security knowledge |
-| Performance review (Pass 4) | Claude | Algorithmic depth |
-| Hard bug escalation | Claude | Novel problems |
-| Iterative write/fix loop | Qwen (local) | Free, unlimited, offline |
-| Test generation | Qwen (local) | High volume, routine |
-| Progress chat & docs | Qwen (local) | Fast, conversational |
+The default `auto` route uses Qwen2.5-Coder 7B through Ollama for ordinary chat and generation. It selects Claude when the user's request contains `architecture`, `security`, `audit`, `threat`, `performance review` or `security review`. Filename-like tokens are stripped before matching. Automatic chat retries with Ollama if the Claude call fails.
+
+| Route at loop startup | Chat and generation | Four review passes | Fixes and per-file audit | Escalated fixes and cross-file audit |
+|---|---|---|---|---|
+| `auto` | Request-based | Ollama for requirements and logic, Claude for security and performance | Ollama | Claude |
+| `ollama` | Ollama | Ollama | Ollama | Ollama |
+| `claude` | Claude | Claude | Ollama | Claude |
+
+In an open terminal, `route` changes chat, generation and review immediately. The fixer and cross-file auditor keep their startup clients. For an entirely local model workflow, set `agent.generation_route: ollama` in `config.yaml` before launching. Web tasks construct a fresh loop from the tab's settings.
 
 ---
 
@@ -82,7 +82,7 @@ User Input (plain English)
 | Storage | 20 GB free (Ollama model + Docker image + logs) |
 | CUDA | 12.x or later |
 
-The agent runs on a consumer GPU. Claude handles tasks that need cloud-scale reasoning; everything else stays local.
+Ollama serves the configured local model. Claude calls send their prompt context to Anthropic. Dependency lookups send package information to OSV.
 
 ---
 
@@ -95,7 +95,7 @@ The agent runs on a consumer GPU. Claude handles tasks that need cloud-scale rea
    ollama pull qwen2.5-coder:7b
    ```
 
-3. **Anthropic API key** — [console.anthropic.com](https://console.anthropic.com)
+3. **Anthropic API key** for routes that call Claude — [console.anthropic.com](https://console.anthropic.com)
    ```powershell
    # Windows — set for current session
    $env:ANTHROPIC_API_KEY = "sk-ant-..."
@@ -155,7 +155,7 @@ python main.py --interface web
 # Opens at http://localhost:7860
 ```
 
-Open **Settings** to set the maximum iterations and choose automatic routing, local Ollama, or Claude for code generation. **Apply** uses your choices for subsequent tasks in the current project and tab, including after a refresh. Choose **Use defaults** and then **Apply** to restore the server configuration. Review, audit, and fix escalation use their existing provider assignments.
+Open **Settings** to set the maximum iterations and choose automatic routing, local Ollama, or Claude for code generation. **Apply** uses your choices for subsequent tasks in the current project and tab, including after a refresh. Choose **Use defaults** and then **Apply** to restore the server configuration. The selected route also governs review, fix escalation and cross-file auditing for the new task, as shown in Model Routing.
 
 ### Full CLI reference
 
@@ -171,24 +171,21 @@ python main.py [OPTIONS]
   --log-level {DEBUG,INFO,WARNING,ERROR}
 ```
 
-### What to type — no commands to memorise
+### Talking to the agent
 
-| What you say | What happens |
-|---|---|
-| `build a REST API for a todo app` | Greenfield — writes from scratch |
-| `add pagination to the /users endpoint` | Feature — adds without breaking existing code |
-| `this crashes when the list is empty` | Targeted debug — reproduces, root-causes, fixes |
-| `debug this` | Full audit — scans every file, fixes all findings |
-| `how's it going?` | Mid-task progress report without interrupting the loop |
-| `what did you change?` | Readable diff of all changes |
-| `why did you do it that way?` | Explanation of a decision |
-| `roll back the last change` | Git revert, no questions asked |
+The terminal indexes the selected project at startup. Ask “Where is model routing implemented?” to inspect the repository using file listing, file reads, text search, project-memory search and Git status. Use `index` to refresh the index after external edits.
+
+For edits, enter `loop add pagination to the users endpoint`. For a full audit, enter `loop debug this`. In the browser, submit the same tasks without the `loop` prefix.
+
+After a terminal loop finishes, ask “Which files changed?” Chat can use its recent loop summaries and tool observations, including observations made before switching providers. `clear` starts a fresh terminal conversation. Persisted project preferences and decisions remain available.
 
 ### Terminal commands
 
 | Command | Description |
 |---------|-------------|
-| `health` | Check Ollama and Claude API connectivity |
+| `health` | Check the local Ollama model and Claude API key configuration |
+| `route` | Display the current route. Set it with `route auto`, `route ollama` or `route claude`. |
+| `clear` | Clear the terminal conversation, tool observations and loop summaries. |
 | `parse <text>` | Show detected mode and task structure |
 | `plan <text>` | Show the deterministic execution plan |
 | `index` | Scan and index the current project into memory |
@@ -266,7 +263,7 @@ Issues by category:
 
 Every piece of code — written, fixed, or modified — goes through four independent review passes. A single failure in any pass sends the code back for targeted fixing.
 
-| Pass | Focus | Model |
+| Pass | Focus | Model in automatic routing |
 |------|-------|-------|
 | 1 — Requirements | Does the code do exactly what was asked? | Qwen (local) |
 | 2 — Logic & Control Flow | Can every branch be traced to a valid outcome? | Qwen (local) |
@@ -299,7 +296,7 @@ A preference or decision stated in session 1 is automatically applied in session
 
 - Generated code runs inside a **Docker container** — `--network=none`, `--memory=512m`, `--cpus=1`
 - Structured patches only support `create`, `replace`, and `append` — no delete or move without explicit review
-- File operations cannot escape the configured project root (`WorkspaceEditor` enforces path boundaries)
+- `WorkspaceEditor` resolves structured patch targets against the configured project root
 - Bandit + Semgrep run on every code output as part of Pass 3 before delivery
 
 ---
@@ -322,7 +319,9 @@ autonomous-coding-agent/
 │   │
 │   ├── orchestrator/
 │   │   ├── graph.py                 AgentLoop orchestrator
-│   │   ├── router.py                Claude vs. Qwen routing rules
+│   │   ├── router.py                Provider selection and automatic chat fallback
+│   │   ├── chat_agent.py            Read-only tool calls for terminal chat
+│   │   ├── session_context.py       Conversation, tool observations and loop summaries
 │   │   ├── state.py                 AgentState, TaskSpec, OperatingMode
 │   │   ├── intent_parser.py         Mode detection from natural language
 │   │   └── iteration_logger.py      JSONL session event logging
@@ -345,7 +344,8 @@ autonomous-coding-agent/
 │   │   └── project_index.py         Codebase indexer + dependency graph
 │   │
 │   └── tools/
-│       ├── model_clients.py         Ollama + Claude API wrappers
+│       ├── model_clients.py         Ollama and Claude generation and chat adapters
+│       ├── workspace_tools.py       File, text search, Git and memory inspection
 │       ├── command_runner.py        Shell command runner
 │       ├── patch_manager.py         Structured JSON patch applier
 │       ├── git_manager.py           Git auto-commit helper
@@ -366,6 +366,7 @@ autonomous-coding-agent/
 ## Running Tests
 
 ```bash
+python -m pip install -e ".[dev,web]"
 python -m pytest tests/ -v
 ```
 
@@ -375,7 +376,7 @@ If `python` is not on your PATH (Windows), use the full path:
 C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
 ```
 
-Expected with web test dependencies installed: **82 passed**, with one existing collection warning.
+Expected with web test dependencies installed: **93 passed**, with one existing collection warning.
 
 ---
 

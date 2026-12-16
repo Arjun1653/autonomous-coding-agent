@@ -106,8 +106,10 @@ def test_reviewer_and_agent_loop_respect_ollama_only_route(tmp_path, monkeypatch
 def test_router_chat_falls_back_to_local_when_claude_unavailable():
     class MissingClaude:
         provider = "claude"
+        calls = 0
 
         def chat(self, messages, system_prompt=None, tools=None):
+            self.calls += 1
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
 
     class LocalFake:
@@ -116,8 +118,10 @@ def test_router_chat_falls_back_to_local_when_claude_unavailable():
         def chat(self, messages, system_prompt=None, tools=None):
             return ChatResponse(provider="ollama", model="qwen2.5-coder:7b", content="local fallback")
 
-    router = ModelRouter(AppSettings(), local_client=LocalFake(), claude_client=MissingClaude())
-    res = router.chat([{"role": "user", "content": "explain this project"}])
+    cloud = MissingClaude()
+    router = ModelRouter(AppSettings(), local_client=LocalFake(), claude_client=cloud)
+    res = router.chat([{"role": "user", "content": "explain this project's architecture"}])
+    assert cloud.calls == 1
     assert res.provider == "ollama"
     assert res.content == "local fallback"
 
