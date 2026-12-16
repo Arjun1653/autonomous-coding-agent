@@ -57,6 +57,97 @@ def test_event_to_message_delivery_returns_none():
     assert _event_to_message("git_commit_attempted", {}) is None
 
 
+def test_view_changes_renders_patch_events_as_literal_text():
+    import json
+    import shutil
+    import subprocess
+
+    from coding_agent.interface.web_ui import _CHAT_HTML
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the web UI script")
+
+    page_script = _CHAT_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    patch_events = [
+        "Patch applied: update \"quotes\" and 'apostrophes'",
+        "Patch rejected:\n<b>literal</b> & &lt;",
+    ]
+    harness = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const [pageScript, patchEvents] = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+const elements = new Map();
+class Element extends EventTarget {
+  children = [];
+  classList = new Set();
+
+  constructor(tagName) {
+    super();
+    this.tagName = tagName;
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    if (child.id) elements.set(child.id, child);
+  }
+
+  replaceChildren() { this.children = []; }
+
+  querySelector(selector) {
+    assert.equal(selector, '.bubble');
+    return this.bubble ??= new Element('div');
+  }
+}
+
+function getElementById(id) {
+  if (!elements.has(id)) elements.set(id, new Element('div'));
+  return elements.get(id);
+}
+
+let stream;
+vm.runInNewContext(pageScript, {
+  document: {getElementById, createElement: tag => new Element(tag)},
+  fetch: async () => ({ok: true, json: async () => ({task_id: 'task'})}),
+  EventSource: class {
+    constructor() { stream = this; }
+    close() {}
+  },
+});
+
+getElementById('msg-input').value = 'test task';
+getElementById('send-btn').onclick();
+setImmediate(() => {
+  stream.onmessage({data: JSON.stringify({
+    type: 'done', result: {status: 'success', iterations: 1, patch_events: patchEvents},
+  })});
+
+  const [link] = getElementById('chat').children.at(-1).bubble.children;
+  assert.equal(link.tagName, 'a');
+  assert.equal(link.textContent, 'View changes');
+  const click = new Event('click', {cancelable: true});
+  link.dispatchEvent(click);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(getElementById('diff-panel').classList.has('open'), true);
+
+  const entries = getElementById('diff-body').children;
+  assert.deepEqual(entries.map(entry => entry.tagName), ['div', 'hr', 'div']);
+  assert.deepEqual([entries[0].textContent, entries[2].textContent], patchEvents);
+});
+"""
+    result = subprocess.run(
+        [node, "-e", harness],
+        input=json.dumps([page_script, patch_events]),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_web_tasks_share_fallback_memory_only_within_the_project(tmp_path, monkeypatch):
     import json
     import sys

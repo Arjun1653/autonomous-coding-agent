@@ -49,6 +49,7 @@ _CHAT_HTML = """\
   .bubble { padding:10px 14px; border-radius:10px; line-height:1.55; white-space:pre-wrap;
             word-break:break-word; font-size:.9rem; }
   .msg.agent .bubble { background:var(--surface); border:1px solid var(--border); }
+  .view-changes { color:var(--accent); margin-left:.25em; }
   .msg.user  .bubble { background:#1f3048; border:1px solid #2d4a6e; }
   .msg.system .bubble { background:#1a1f24; border:1px solid var(--border);
                         color:var(--sub); font-size:.8rem; font-family:monospace; }
@@ -92,7 +93,9 @@ _CHAT_HTML = """\
   #diff-panel.open { display:flex; }
   #diff-header { padding:12px 16px; border-bottom:1px solid var(--border);
                  display:flex; justify-content:space-between; align-items:center; }
-  #diff-body { flex:1; overflow:auto; padding:16px; font-family:monospace; font-size:.82rem; }
+  #diff-body { flex:1; overflow:auto; padding:16px; font-family:monospace; font-size:.82rem;
+               white-space:pre-wrap; }
+  #diff-body hr { border-color:var(--border); margin:8px 0; }
   #diff-close { background:none; color:var(--sub); border:1px solid var(--border);
                 padding:4px 10px; font-size:.8rem; }
 </style>
@@ -213,7 +216,13 @@ function escHtml(s) {
 function showDiff(patchEvents) {
   const panel = document.getElementById('diff-panel');
   const body = document.getElementById('diff-body');
-  body.innerHTML = patchEvents.map(e => `<div>${escHtml(e)}</div>`).join('<hr style="border-color:var(--border);margin:8px 0">');
+  body.replaceChildren();
+  patchEvents.forEach((patchEvent, index) => {
+    if (index > 0) body.appendChild(document.createElement('hr'));
+    const entry = document.createElement('div');
+    entry.textContent = patchEvent;
+    body.appendChild(entry);
+  });
   panel.classList.add('open');
 }
 
@@ -265,8 +274,14 @@ function sendMessage() {
       buffer = summary;
       updateMessage(agentId, buffer);
       if (r.patch_events && r.patch_events.length) {
-        const link = document.createElement('span');
-        link.innerHTML = ' <a href="#" onclick="showDiff(' + JSON.stringify(r.patch_events).replace(/"/g,'\\"') + ');return false" style="color:var(--accent)">View changes</a>';
+        const link = document.createElement('a');
+        link.href = '#';
+        link.className = 'view-changes';
+        link.textContent = 'View changes';
+        link.addEventListener('click', event => {
+          event.preventDefault();
+          showDiff(r.patch_events);
+        });
         document.getElementById(agentId).querySelector('.bubble').appendChild(link);
       }
       setStatus(false, 'Ready');
