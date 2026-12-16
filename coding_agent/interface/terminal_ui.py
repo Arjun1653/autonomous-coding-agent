@@ -15,6 +15,7 @@ from coding_agent.orchestrator.chat_agent import ChatAgent
 from coding_agent.orchestrator.graph import AgentLoop
 from coding_agent.orchestrator.intent_parser import IntentParser
 from coding_agent.orchestrator.router import ModelRouter
+from coding_agent.orchestrator.session_context import SessionContext
 from coding_agent.tools.docker_runner import DockerSandbox
 
 
@@ -26,7 +27,13 @@ class TerminalUI:
         self.router = ModelRouter(config)
         self.intent_parser = IntentParser()
         self.project_indexer = ProjectIndexer(config.project_index)
-        self.loop = AgentLoop(config=config, project_root=self.project_root, router=self.router)
+        self.session_context = SessionContext()
+        self.loop = AgentLoop(
+            config=config,
+            project_root=self.project_root,
+            router=self.router,
+            session_context=self.session_context,
+        )
         self.memory_store = self.loop.memory_store
         self.context_injector = self.loop.context_injector
         self.preference_memory = self.loop.preference_memory
@@ -44,6 +51,7 @@ class TerminalUI:
             router=self.router,
             memory_store=self.memory_store,
             indexer=self.project_indexer,
+            session_context=self.session_context,
         )
 
     def run(self) -> None:
@@ -58,7 +66,8 @@ class TerminalUI:
                 f"[dim]Indexed {len(index.files)} files in {self.project_root.name}.[/dim]"
             )
         self.console.print(
-            "Commands: [bold]health[/bold] · [bold]parse <text>[/bold] · [bold]plan <text>[/bold] · "
+            "Commands: [bold]health[/bold] · [bold]route <auto|ollama|claude>[/bold] · "
+            "[bold]parse <text>[/bold] · [bold]plan <text>[/bold] · "
             "[bold]index[/bold] · [bold]checks[/bold] · [bold]review <text>[/bold] · "
             "[bold]loop <text>[/bold] · [bold]memory search <query>[/bold] · "
             "[bold]reject <approach> | <reason>[/bold] · [bold]decide <decision> | <rationale>[/bold] · "
@@ -112,6 +121,17 @@ class TerminalUI:
             if lower == "clear":
                 self.chat_agent.clear_history()
                 self.console.print("[dim]Conversation history cleared.[/dim]")
+                continue
+
+            if lower == "route" or lower.startswith("route "):
+                mode = lower[5:].strip()
+                if not mode:
+                    self.console.print(f"Current generation route: [bold]{self.config.agent.generation_route}[/bold]")
+                elif mode in {"auto", "ollama", "claude"}:
+                    self.config.agent.generation_route = mode  # type: ignore[assignment]
+                    self.console.print(f"[green]Generation route set to: {mode}[/green]")
+                else:
+                    self.console.print("[yellow]Usage: route <auto|ollama|claude>[/yellow]")
                 continue
 
             if lower == "checks":

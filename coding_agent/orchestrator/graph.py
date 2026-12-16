@@ -21,6 +21,7 @@ from coding_agent.nodes.reviewer import ReviewReport, ReviewerNode, ReviewSeveri
 from coding_agent.nodes.tester import CheckSummary, TesterNode, VerificationSummary
 from coding_agent.orchestrator.iteration_logger import IterationLogger
 from coding_agent.orchestrator.router import ModelRouter
+from coding_agent.orchestrator.session_context import SessionContext
 from coding_agent.orchestrator.state import OperatingMode, TaskSpec
 from coding_agent.tools.git_manager import GitManager
 from coding_agent.tools.dep_auditor import DependencyAuditError
@@ -77,6 +78,7 @@ class AgentLoop:
     memory_store: ChromaStore | None = None
     context_injector: ContextInjector | None = None
     preference_memory: PreferenceMemory | None = None
+    session_context: SessionContext | None = None
     _failure_counts: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -90,13 +92,18 @@ class AgentLoop:
             run_mutation=self.config.tools.mutation_testing,
             run_coverage=self.config.tools.mutation_testing,
         )
+        secondary_client = (
+            self.router.local_client
+            if self.config.agent.generation_route == "ollama"
+            else self.router.claude_client
+        )
         self.reviewer = self.reviewer or ReviewerNode(self.config)
-        self.fixer = self.fixer or FixerNode(self.router.local_client, self.router.claude_client)
+        self.fixer = self.fixer or FixerNode(self.router.local_client, secondary_client)
         self.deliverer = self.deliverer or DelivererNode()
         self.logger = self.logger or IterationLogger(self.config.app.logs_dir)
         self.patch_applier = self.patch_applier or StructuredPatchApplier(self.project_root)
         self.git_manager = self.git_manager or GitManager(self.project_root)
-        self.auditor = self.auditor or AuditorNode(self.router.local_client, self.router.claude_client)
+        self.auditor = self.auditor or AuditorNode(self.router.local_client, secondary_client)
         if self.memory_store is None:
             self.memory_store = ChromaStore(self.config.memory, self.project_root)
         elif self.memory_store.project_root not in (None, self.project_root):
@@ -134,6 +141,10 @@ class AgentLoop:
         memory_context = self.context_injector.build_context(task) if self.context_injector else ""
         if memory_context:
             self.logger.write_event(session_id, "memory_context_injected", {"length": len(memory_context)})
+        if self.session_context is not None:
+            loop_ctx = self.session_context.format_for_loop()
+            if loop_ctx:
+                memory_context = f"{memory_context}\n\n{loop_ctx}".strip() if memory_context else loop_ctx
 
         generation = self.generator.run(
             plan,
@@ -174,7 +185,10 @@ class AgentLoop:
             failure_key = self.fixer._failure_key(verification, review_report)
             self._failure_counts[failure_key] = self._failure_counts.get(failure_key, 0) + 1
             escalate = self._failure_counts[failure_key] >= self.config.agent.repeated_fix_escalation_count
-            fix = self.fixer.run(task, verification, review_report, iterations, escalate=escalate)
+            fix_kwargs = {"escalate": escalate}
+            if fix_attempts:
+                fix_kwargs["prior_attempts"] = fix_attempts[-5:]
+            fix = self.fixer.run(task, verification, review_report, iterations, **fix_kwargs)
             patch_files = {}
             patch_applied = self._apply_fix(
                 session_id, iterations, fix, failure_key, escalate, fix_attempts, patch_events, patch_files, dependencies
@@ -200,6 +214,10 @@ class AgentLoop:
             changed_files=list(effective_changed_files),
         )
         git_events = self._finish_delivery(session_id, task, delivery, generation.response.content)
+        if self.session_context is not None:
+            self.session_context.record_loop_run(
+                task.summary, delivery.status, iterations, list(effective_changed_files)
+            )
 
         return AgentLoopResult(
             session_id=session_id,
@@ -254,8 +272,10 @@ class AgentLoop:
             failure_key = repr(sorted(history.outstanding)) + self.fixer._failure_key(verification, review)
             failure_counts[failure_key] = failure_counts.get(failure_key, 0) + 1
             escalate = failure_counts[failure_key] >= self.config.agent.repeated_fix_escalation_count
-            fix = self.fixer.run(task, verification, review, iteration, escalate=escalate,
-                                 audit_context=audit_context)
+            fix_kwargs = {"escalate": escalate, "audit_context": audit_context}
+            if fix_attempts:
+                fix_kwargs["prior_attempts"] = fix_attempts[-5:]
+            fix = self.fixer.run(task, verification, review, iteration, **fix_kwargs)
             if self._apply_fix(session_id, iteration, fix, failure_key, escalate,
                                fix_attempts, patch_events, changed_files, dependencies):
                 history.clean_passes = 0
@@ -283,6 +303,10 @@ class AgentLoop:
         })
         summary = self.auditor.to_markdown(report)
         git_events = self._finish_delivery(session_id, task, delivery, summary)
+        if self.session_context is not None:
+            self.session_context.record_loop_run(
+                task.summary, delivery.status, iteration, list(changed_files)
+            )
         return AgentLoopResult(
             session_id=session_id, task=task, plan=plan, status=delivery.status,
             iterations=iteration, generation=summary, verification=verification,

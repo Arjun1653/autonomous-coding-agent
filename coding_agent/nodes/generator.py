@@ -54,7 +54,14 @@ class GeneratorNode:
             "Read the provided codebase context carefully, then implement the requested changes. "
             "Output ONLY a JSON patch — no prose, no markdown."
         )
-        response = self.router.generate(prompt, system_prompt=system)
+        try:
+            response = self.router.generate(
+                prompt,
+                system_prompt=system,
+                prompt_hint=user_input or plan.summary,
+            )
+        except TypeError:
+            response = self.router.generate(prompt, system_prompt=system)
         return GenerationResult(plan_summary=plan.summary, response=response)
 
     # ------------------------------------------------------------------

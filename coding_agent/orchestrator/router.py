@@ -23,27 +23,6 @@ _COMPLEX_MARKERS = (
     "threat",
     "performance review",
     "security review",
-    "understand",
-    "explain",
-    "explore",
-    "inspect",
-    "go through",
-    "analyze",
-    "analyse",
-    "overview",
-    "summarize",
-    "summarise",
-    "codebase",
-    "repository",
-    "everything",
-    "folder",
-    "project",
-    "refactor",
-    "debug",
-    "design",
-    "tell me about",
-    "what is in",
-    "what's in",
 )
 
 
@@ -78,12 +57,17 @@ class ModelRouter:
             return self.claude_client
         # Strip file references so e.g. "MATRIMONY_AUDIT.md" doesn't match "audit"
         clean = _PATH_RE.sub(" ", prompt).lower()
-        if any(marker in clean for marker in _COMPLEX_MARKERS) or len(clean.split()) >= 18:
+        if any(marker in clean for marker in _COMPLEX_MARKERS):
             return self.claude_client
         return self.local_client
 
-    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
-        client = self.route_for_prompt(prompt)
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        prompt_hint: str | None = None,
+    ) -> ModelResponse:
+        client = self.route_for_prompt(prompt if prompt_hint is None else prompt_hint)
         return client.generate(prompt, system_prompt=system_prompt)
 
     def chat(

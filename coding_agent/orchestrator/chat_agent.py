@@ -8,6 +8,7 @@ from coding_agent.config import AppSettings
 from coding_agent.memory.chroma_store import ChromaStore
 from coding_agent.memory.project_index import ProjectIndex, ProjectIndexer
 from coding_agent.orchestrator.router import ModelRouter
+from coding_agent.orchestrator.session_context import SessionContext
 from coding_agent.tools.workspace_tools import WorkspaceToolkit, build_repo_map
 
 
@@ -29,6 +30,7 @@ class ChatAgent:
         router: ModelRouter | None = None,
         memory_store: ChromaStore | None = None,
         indexer: ProjectIndexer | None = None,
+        session_context: SessionContext | None = None,
         max_tool_rounds: int = 8,
         max_history_messages: int = 20,
     ) -> None:
@@ -39,13 +41,17 @@ class ChatAgent:
         self.indexer = indexer or ProjectIndexer(config.project_index)
         self.max_tool_rounds = max_tool_rounds
         self.max_history_messages = max_history_messages
+        self.session_context = session_context or SessionContext(max_history_messages=max_history_messages)
         self.toolkit = WorkspaceToolkit(
             self.project_root,
             memory_store=self.memory_store,
             ignore_dirs=set(config.project_index.ignore_dirs) or None,
         )
-        self.history: list[dict[str, Any]] = []
         self._index: ProjectIndex | None = None
+
+    @property
+    def history(self) -> list[dict[str, Any]]:
+        return self.session_context.history
 
     def refresh_index(self) -> ProjectIndex:
         self._index = self.indexer.build(self.project_root)
@@ -54,7 +60,7 @@ class ChatAgent:
         return self._index
 
     def clear_history(self) -> None:
-        self.history.clear()
+        self.session_context.clear()
 
     def _build_system_prompt(self, user_input: str) -> str:
         if self._index is None:
@@ -72,12 +78,16 @@ class ChatAgent:
                 items = "\n".join(f"- [{r.metadata.get('type', 'memory')}] {r.text}" for r in records)
                 memory_section = f"\n\nRelevant project memory:\n{items}"
 
+        shared_context = self.session_context.format_for_chat()
+        shared_section = f"\n\n{shared_context}" if shared_context else ""
+
         return (
             "You are an intelligent, concise Autonomous Coding Agent assistant.\n"
             f"You are currently opened inside the user's project directory: {self.project_root}\n\n"
             "Workspace overview:\n"
             f"{repo_map}"
-            f"{memory_section}\n\n"
+            f"{memory_section}"
+            f"{shared_section}\n\n"
             "Instructions:\n"
             "- You already know the project folder and path above—never ask the user where the folder is or what files are inside it.\n"
             "- When asked to explore, understand, explain, review, or find anything in the project, immediately call "
@@ -125,6 +135,12 @@ class ChatAgent:
                 if on_tool_call is not None:
                     on_tool_call(tc.name, tc.arguments)
                 output = self.toolkit.execute(tc.name, tc.arguments)
+                self.session_context.record_observation(
+                    tc.name,
+                    tc.arguments,
+                    output,
+                    provider=last_response.provider,
+                )
                 working_messages.append(
                     {
                         "role": "tool",
@@ -144,10 +160,7 @@ class ChatAgent:
 
         assert last_response is not None
         final_text = last_response.content or "[empty response]"
-        self.history.append({"role": "user", "content": user_input})
-        self.history.append({"role": "assistant", "content": final_text})
-        if len(self.history) > self.max_history_messages:
-            self.history = self.history[-self.max_history_messages :]
+        self.session_context.record_turn(user_input, final_text)
 
         return ChatTurnResult(
             provider=last_response.provider,

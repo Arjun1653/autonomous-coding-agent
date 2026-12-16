@@ -109,6 +109,10 @@ class ReviewerNode:
         return self._parse_response(review_pass, response)
 
     def _client_for_pass(self, review_pass: ReviewPass) -> ModelClient:
+        if self.config.agent.generation_route == "ollama":
+            return self.local_client
+        if self.config.agent.generation_route == "claude":
+            return self.claude_client
         if review_pass in {ReviewPass.REQUIREMENTS, ReviewPass.LOGIC}:
             return self.local_client
         return self.claude_client

@@ -27,9 +27,18 @@ class FixerNode:
         attempt: int,
         escalate: bool = False,
         audit_context: str = "",
+        prior_attempts: list[str] | None = None,
     ) -> FixResult:
         client = self.escalation_client if escalate else self.local_client
         prompt = self._build_prompt(task, verification, review_report, attempt)
+        if prior_attempts:
+            prior_lines = "\n".join(
+                f"- Attempt {idx}: {item[:400]}" for idx, item in enumerate(prior_attempts, start=1)
+            )
+            prompt = (
+                f"Previous fix attempts that did not resolve the issue (avoid repeating them):\n"
+                f"{prior_lines}\n\n{prompt}"
+            )
         if audit_context:
             prompt = f"{audit_context}\n\n{prompt}"
         response = client.generate(
