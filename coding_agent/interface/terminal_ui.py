@@ -11,6 +11,7 @@ from coding_agent.memory.project_index import ProjectIndexer
 from coding_agent.nodes.planner import PlannerNode
 from coding_agent.nodes.reviewer import ReviewerNode
 from coding_agent.nodes.tester import TesterNode
+from coding_agent.orchestrator.chat_agent import ChatAgent
 from coding_agent.orchestrator.graph import AgentLoop
 from coding_agent.orchestrator.intent_parser import IntentParser
 from coding_agent.orchestrator.router import ModelRouter
@@ -37,6 +38,13 @@ class TerminalUI:
         )
         self.reviewer = ReviewerNode(config)
         self.docker = DockerSandbox(self.project_root)
+        self.chat_agent = ChatAgent(
+            config=config,
+            project_root=self.project_root,
+            router=self.router,
+            memory_store=self.memory_store,
+            indexer=self.project_indexer,
+        )
 
     def run(self) -> None:
         self.console.print(Panel.fit(
@@ -44,12 +52,17 @@ class TerminalUI:
             subtitle=f"project: {self.project_root.name}  •  v0.1.0",
         ))
         self._print_health_checks()
+        if self.project_root.is_dir():
+            index = self.chat_agent.refresh_index()
+            self.console.print(
+                f"[dim]Indexed {len(index.files)} files in {self.project_root.name}.[/dim]"
+            )
         self.console.print(
             "Commands: [bold]health[/bold] · [bold]parse <text>[/bold] · [bold]plan <text>[/bold] · "
             "[bold]index[/bold] · [bold]checks[/bold] · [bold]review <text>[/bold] · "
             "[bold]loop <text>[/bold] · [bold]memory search <query>[/bold] · "
             "[bold]reject <approach> | <reason>[/bold] · [bold]decide <decision> | <rationale>[/bold] · "
-            "[bold]docker[/bold] · [bold]exit[/bold]"
+            "[bold]docker[/bold] · [bold]clear[/bold] · [bold]exit[/bold]"
         )
 
         while True:
@@ -88,13 +101,17 @@ class TerminalUI:
                 continue
 
             if lower == "index":
-                index = self.project_indexer.build(self.project_root)
-                self.memory_store.add_project_index(index)
+                index = self.chat_agent.refresh_index()
                 backend = "ChromaDB" if self.memory_store.using_chroma else "in-memory"
                 self.console.print(
                     f"Indexed {len(index.files)} files. "
                     f"Languages: {index.languages}. Memory: {backend}"
                 )
+                continue
+
+            if lower == "clear":
+                self.chat_agent.clear_history()
+                self.console.print("[dim]Conversation history cleared.[/dim]")
                 continue
 
             if lower == "checks":
@@ -141,15 +158,16 @@ class TerminalUI:
                     self.console.print("[yellow]Usage: decide <decision> | <rationale>[/yellow]")
                 continue
 
-            # Default: route to model
+            # Default: route to context-aware, tool-enabled ChatAgent
             try:
-                response = self.router.generate(
-                    user_input,
-                    system_prompt="You are a concise autonomous coding agent assistant.",
-                )
+                def _on_tool(tool_name: str, tool_args: dict) -> None:
+                    args_str = ", ".join(f"{k}={v!r}" for k, v in tool_args.items())
+                    self.console.print(f"[dim]  -> {tool_name}({args_str})[/dim]")
+
+                result = self.chat_agent.respond(user_input, on_tool_call=_on_tool)
                 self.console.print(
-                    f"[bold green]Agent ({response.provider}:{response.model})> [/bold green]"
-                    f"{response.content or '[empty response]'}"
+                    f"[bold green]Agent ({result.provider}:{result.model})> [/bold green]"
+                    f"{result.content or '[empty response]'}"
                 )
             except Exception as exc:
                 self.console.print(f"[bold red]Agent error> [/bold red]{exc}")

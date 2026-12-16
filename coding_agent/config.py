@@ -21,6 +21,7 @@ class ModelConfig(BaseModel):
     ollama_base_url: str = "http://localhost:11434"
     claude_model: str = "claude-sonnet-4-6"
     claude_timeout_seconds: int = 120
+    claude_max_tokens: int = 4096
 
 
 GenerationRoute = Literal["auto", "ollama", "claude"]

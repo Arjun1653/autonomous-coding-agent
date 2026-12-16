@@ -1,13 +1,63 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from coding_agent.config import AppSettings
-from coding_agent.tools.model_clients import ClaudeClient, ModelClient, ModelResponse, OllamaClient
+from coding_agent.tools.model_clients import (
+    ChatResponse,
+    ClaudeClient,
+    ModelClient,
+    ModelResponse,
+    OllamaClient,
+)
 
 # File-path tokens (e.g. MATRIMONY_AUDIT.md, src/routes/family.ts) are stripped
 # before keyword matching so filenames don't accidentally trigger Claude routing.
-_PATH_RE = re.compile(r'\S+\.\w{1,6}')
+_PATH_RE = re.compile(r"\S+\.\w{1,6}")
+
+_COMPLEX_MARKERS = (
+    "architecture",
+    "security",
+    "audit",
+    "threat",
+    "performance review",
+    "security review",
+    "understand",
+    "explain",
+    "explore",
+    "inspect",
+    "go through",
+    "analyze",
+    "analyse",
+    "overview",
+    "summarize",
+    "summarise",
+    "codebase",
+    "repository",
+    "everything",
+    "folder",
+    "project",
+    "refactor",
+    "debug",
+    "design",
+    "tell me about",
+    "what is in",
+    "what's in",
+)
+
+
+def _call_chat(
+    client: Any,
+    messages: list[dict[str, Any]],
+    system_prompt: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> ChatResponse:
+    if hasattr(client, "chat"):
+        return client.chat(messages, system_prompt=system_prompt, tools=tools)
+    prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
+    response = client.generate(prompt, system_prompt=system_prompt)
+    return ChatResponse(provider=response.provider, model=response.model, content=response.content)
 
 
 class ModelRouter:
@@ -28,21 +78,33 @@ class ModelRouter:
             return self.claude_client
         # Strip file references so e.g. "MATRIMONY_AUDIT.md" doesn't match "audit"
         clean = _PATH_RE.sub(" ", prompt).lower()
-        complex_markers = (
-            "architecture",
-            "security",
-            "audit",
-            "threat",
-            "performance review",
-            "security review",
-        )
-        if any(marker in clean for marker in complex_markers):
+        if any(marker in clean for marker in _COMPLEX_MARKERS) or len(clean.split()) >= 18:
             return self.claude_client
         return self.local_client
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
         client = self.route_for_prompt(prompt)
         return client.generate(prompt, system_prompt=system_prompt)
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        prompt_hint: str | None = None,
+    ) -> ChatResponse:
+        if prompt_hint is None:
+            prompt_hint = next(
+                (str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"),
+                "",
+            )
+        client = self.route_for_prompt(prompt_hint)
+        try:
+            return _call_chat(client, messages, system_prompt=system_prompt, tools=tools)
+        except Exception:
+            if self.config.agent.generation_route == "auto" and client is self.claude_client:
+                return _call_chat(self.local_client, messages, system_prompt=system_prompt, tools=tools)
+            raise
 
     def health_checks(self):
         return [self.local_client.health_check(), self.claude_client.health_check()]

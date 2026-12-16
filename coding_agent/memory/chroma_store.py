@@ -60,8 +60,10 @@ class ChromaStore:
                     f"{indexed_file.relative_path.as_posix()} "
                     f"{indexed_file.language} imports {' '.join(indexed_file.imports)} "
                     f"symbols {' '.join(indexed_file.symbols)}"
+                    + (f" preview {indexed_file.preview}" if indexed_file.preview else "")
                 ),
                 metadata={
+                    "type": "project_file",
                     "path": indexed_file.relative_path.as_posix(),
                     "language": indexed_file.language,
                 },

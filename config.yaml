@@ -31,10 +31,29 @@ project_index:
     - .jsx
     - .ts
     - .tsx
+    - .html
+    - .htm
+    - .css
+    - .scss
+    - .sql
+    - .sh
+    - .ps1
+    - .bat
+    - .go
+    - .rs
+    - .java
+    - .c
+    - .cpp
+    - .h
     - .json
     - .yaml
     - .yml
     - .toml
+    - .xml
+    - .ini
+    - .cfg
+    - .env
+    - .csv
     - .md
     - .txt
   ignore_dirs:
@@ -48,6 +67,7 @@ project_index:
     - .mypy_cache
     - .pytest_cache
     - .ruff_cache
+    - .chroma
 
 tools:
   use_docker_sandbox: true
