@@ -18,7 +18,7 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **67 tests**
+- **82 tests**
 
 ---
 
@@ -375,7 +375,7 @@ If `python` is not on your PATH (Windows), use the full path:
 C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
 ```
 
-Expected with web test dependencies installed: **67 passed**, with one existing collection warning.
+Expected with web test dependencies installed: **82 passed**, with one existing collection warning.
 
 ---
 
@@ -402,5 +402,8 @@ All 16 phases of the original SRS are implemented and tested.
 | 14 | MutationRunner + CoverageRunner — test suite strength verification | Done |
 | 15 | argparse CLI, optional dependency groups, terminal docker/memory/reject/decide commands | Done |
 
-**Possible future extensions:**
-- Dependency CVE auditor before adding new packages
+### Dependency advisory checks
+
+Before writing a generated patch or a fix, the agent compares the current and proposed dependency declarations. It queries OSV for added packages and changed versions. A match on an exact version blocks the entire patch and sends the advisory IDs to the fixer. If the lookup fails, the agent reports the incomplete check and can retry. [OSV batch API](https://google.github.io/osv.dev/post-v1-querybatch/)
+
+Coverage includes pip requirements files, Python project and build dependencies in `pyproject.toml`, npm dependency groups in `package.json`, and versions introduced in uv, Poetry, npm and npm shrinkwrap lockfiles. The query sends package names, ecosystems and exact versions when available. For ranges and tags, package-level matches appear in the task result for review. Local and direct references are reported as unverified. This check covers changed declarations and lockfile entries. It does not resolve or install packages.

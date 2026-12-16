@@ -34,7 +34,7 @@ class WorkspaceEditor:
         return [self.apply_operation(operation) for operation in operations]
 
     def apply_operation(self, operation: FileOperation) -> FileChangeResult:
-        target = self._resolve_safe_path(operation.path)
+        target = self.resolve_path(operation.path)
 
         if operation.operation == FileOperationType.CREATE:
             if target.exists():
@@ -65,10 +65,10 @@ class WorkspaceEditor:
         raise ValueError(f"Unsupported operation: {operation.operation}")
 
     def read_text(self, path: str | Path) -> str:
-        target = self._resolve_safe_path(Path(path))
+        target = self.resolve_path(Path(path))
         return target.read_text(encoding="utf-8")
 
-    def _resolve_safe_path(self, path: str | Path) -> Path:
+    def resolve_path(self, path: str | Path) -> Path:
         path = Path(path)
         target = path if path.is_absolute() else self.project_root / path
         resolved = target.resolve()

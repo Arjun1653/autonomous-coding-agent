@@ -258,6 +258,7 @@ function sendMessage() {
       const r = data.result;
       let summary = `Status: ${r.status}\\nIterations: ${r.iterations}`;
       if (r.unresolved_report) summary += '\\n\\n' + r.unresolved_report;
+      if (r.dependency_notes?.length) summary += '\\n\\n' + r.dependency_notes.join('\\n');
       if (r.audit_report) {
         summary += `\\n\\nAudit: ${r.audit_report.issues_found} issues found, ${r.audit_report.issues_remaining} remaining.`;
       }

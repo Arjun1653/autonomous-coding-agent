@@ -18,16 +18,23 @@ from coding_agent.nodes.generator import GeneratorNode
 from coding_agent.nodes.parser import ParserNode
 from coding_agent.nodes.planner import ExecutionPlan, PlannerNode
 from coding_agent.nodes.reviewer import ReviewReport, ReviewerNode, ReviewSeverity
-from coding_agent.nodes.tester import TesterNode, VerificationSummary
+from coding_agent.nodes.tester import CheckSummary, TesterNode, VerificationSummary
 from coding_agent.orchestrator.iteration_logger import IterationLogger
 from coding_agent.orchestrator.router import ModelRouter
 from coding_agent.orchestrator.state import OperatingMode, TaskSpec
 from coding_agent.tools.git_manager import GitManager
+from coding_agent.tools.dep_auditor import DependencyAuditError
 from coding_agent.tools.structured_patch import StructuredPatchApplier, StructuredPatchError
 
 
 class LoopStatus(str):
     pass
+
+
+@dataclass
+class DependencyChecks:
+    notes: list[str] = field(default_factory=list)
+    rejection: str = ""
 
 
 class AgentLoopResult(BaseModel):
@@ -42,6 +49,7 @@ class AgentLoopResult(BaseModel):
     delivery: DeliverySummary
     fix_attempts: list[str] = Field(default_factory=list)
     patch_events: list[str] = Field(default_factory=list)
+    dependency_notes: list[str] = Field(default_factory=list)
     git_events: list[str] = Field(default_factory=list)
     unresolved_report: str | None = None
     audit_report: AuditReport | None = None
@@ -147,25 +155,16 @@ class AgentLoop:
         effective_changed_files = changed_files or {"generated_plan.txt": generation.response.content}
         fix_attempts: list[str] = []
         patch_events: list[str] = []
+        dependencies = DependencyChecks()
 
         # Apply the generator's output as an initial patch if it is valid JSON
         try:
-            patch_result = self.patch_applier.parse_preview_apply(generation.response.content)
-            patch_events.extend(patch_result.changes)
-            effective_changed_files = self.patch_applier.collect_changed_files(patch_result)
-            self.logger.write_event(
-                session_id,
-                "patch_applied",
-                {
-                    "summary": patch_result.summary,
-                    "changes": patch_result.changes,
-                    "previews": [p.model_dump(mode="json") for p in patch_result.previews],
-                },
-            )
+            files = self._apply_patch(session_id, generation.response.content, 1, patch_events, dependencies)
+            effective_changed_files = files if files is not None else dict(changed_files or {})
         except StructuredPatchError:
             pass  # generator produced a plan, not a patch — fixer loop will write the code
 
-        verification, review_report = self._verify(session_id, task, effective_changed_files, 1)
+        verification, review_report = self._verify(session_id, task, effective_changed_files, 1, dependencies)
 
         iterations = 1
         while (
@@ -178,15 +177,15 @@ class AgentLoop:
             fix = self.fixer.run(task, verification, review_report, iterations, escalate=escalate)
             patch_files = {}
             patch_applied = self._apply_fix(
-                session_id, iterations, fix, failure_key, escalate, fix_attempts, patch_events, patch_files
+                session_id, iterations, fix, failure_key, escalate, fix_attempts, patch_events, patch_files, dependencies
             )
             if patch_applied:
                 effective_changed_files = patch_files
             iterations += 1
-            if not patch_applied:
+            if not patch_applied and not dependencies.rejection:
                 continue
 
-            verification, review_report = self._verify(session_id, task, effective_changed_files, iterations)
+            verification, review_report = self._verify(session_id, task, effective_changed_files, iterations, dependencies)
 
         unresolved_report = None
         if not verification.passed or not review_report.passed:
@@ -214,6 +213,7 @@ class AgentLoop:
             delivery=delivery,
             fix_attempts=fix_attempts,
             patch_events=patch_events,
+            dependency_notes=dependencies.notes,
             git_events=git_events,
             unresolved_report=unresolved_report,
             log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
@@ -229,6 +229,7 @@ class AgentLoop:
         fix_attempts: list[str] = []
         patch_events: list[str] = []
         failure_counts: dict[str, int] = {}
+        dependencies = DependencyChecks()
         for iteration in range(1, limit + 1):
             if iteration > 1:
                 index = self.indexer.build(self.project_root)
@@ -239,7 +240,7 @@ class AgentLoop:
                 "issues_remaining": report.issues_remaining, "clean_passes": report.clean_passes,
             })
             verification, review = self._verify(
-                session_id, task, changed_files, iteration, audit_summary=self.auditor.to_markdown(report)
+                session_id, task, changed_files, iteration, dependencies, audit_summary=self.auditor.to_markdown(report)
             )
             checks_passed = verification.passed and review.passed
             if (checks_passed and report.clean_passes >= required) or iteration == limit:
@@ -256,7 +257,7 @@ class AgentLoop:
             fix = self.fixer.run(task, verification, review, iteration, escalate=escalate,
                                  audit_context=audit_context)
             if self._apply_fix(session_id, iteration, fix, failure_key, escalate,
-                               fix_attempts, patch_events, changed_files):
+                               fix_attempts, patch_events, changed_files, dependencies):
                 history.clean_passes = 0
 
         delivery = self.deliverer.run(task, iteration, verification, review, list(changed_files))
@@ -287,6 +288,7 @@ class AgentLoop:
             iterations=iteration, generation=summary, verification=verification,
             review_report=review, delivery=delivery, fix_attempts=fix_attempts,
             patch_events=patch_events, git_events=git_events, unresolved_report=unresolved,
+            dependency_notes=dependencies.notes,
             audit_report=report, audit_report_path=path,
             log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
         )
@@ -308,6 +310,7 @@ class AgentLoop:
     def _apply_fix(
         self, session_id: str, iterations: int, fix: FixResult, failure_key: str, escalate: bool,
         fix_attempts: list[str], patch_events: list[str], changed_files: dict[str, str],
+        dependencies: DependencyChecks,
     ) -> bool:
         fix_attempts.append(fix.response.content)
         self.logger.write_event(
@@ -322,21 +325,12 @@ class AgentLoop:
                 "content": fix.response.content,
             },
         )
-        patch_applied = False
         try:
-            patch_result = self.patch_applier.parse_preview_apply(fix.response.content)
-            patch_applied = True
-            patch_events.extend(patch_result.changes)
-            changed_files.update(self.patch_applier.collect_changed_files(patch_result))
-            self.logger.write_event(
-                session_id,
-                "patch_applied",
-                {
-                    "summary": patch_result.summary,
-                    "changes": patch_result.changes,
-                    "previews": [preview.model_dump(mode="json") for preview in patch_result.previews],
-                },
-            )
+            files = self._apply_patch(session_id, fix.response.content, iterations, patch_events, dependencies)
+            if files is None:
+                return False
+            changed_files.update(files)
+            return True
         except StructuredPatchError as exc:
             patch_events.append(f"Patch rejected: {exc}")
             self.logger.write_event(
@@ -347,7 +341,23 @@ class AgentLoop:
                     "reason": str(exc),
                 },
             )
-        return patch_applied
+            return False
+
+    def _apply_patch(
+        self, session_id: str, content: str, iteration: int, events: list[str], dependencies: DependencyChecks,
+    ) -> dict[str, str] | None:
+        try:
+            patch = self.patch_applier.parse_preview_apply(content)
+        except DependencyAuditError as exc:
+            dependencies.rejection = f"{exc} The entire patch was withheld. Resubmit all intended edits."
+            events.append(f"Patch rejected: {exc}")
+            self.logger.write_event(session_id, "patch_rejected", {"iteration": iteration, "reason": str(exc)})
+            return None
+        dependencies.rejection = ""
+        dependencies.notes.extend(note for note in patch.dependency_notes if note not in dependencies.notes)
+        events.extend(patch.changes)
+        self.logger.write_event(session_id, "patch_applied", patch.model_dump(mode="json"))
+        return self.patch_applier.collect_changed_files(patch)
 
     def _finish_delivery(
         self, session_id: str, task: TaskSpec, delivery: DeliverySummary, generation: str
@@ -380,9 +390,14 @@ class AgentLoop:
 
     def _verify(
         self, session_id: str, task: TaskSpec, changed_files: dict[str, str], iteration: int,
+        dependencies: DependencyChecks,
         audit_summary: str = "",
     ) -> tuple[VerificationSummary, ReviewReport]:
         verification = self.tester.run(self.project_root)
+        if dependencies.rejection:
+            verification.static_analysis.append(CheckSummary(
+                name="dependency audit", passed=False, skipped=False, detail=dependencies.rejection,
+            ))
         analysis = self._verification_text(verification, "static_analysis")
         if audit_summary:
             analysis += f"\n\nCurrent whole-project scan:\n{audit_summary}"

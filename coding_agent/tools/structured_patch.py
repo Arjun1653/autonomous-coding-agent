@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import difflib
 import json
+from collections import Counter
 from pathlib import Path
+from threading import Lock
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from coding_agent.tools.dep_auditor import DependencyAuditError, audit_dependencies, is_dependency_file
 from coding_agent.tools.patch_manager import (
     FileChangeResult,
     FileOperation,
@@ -16,6 +19,9 @@ from coding_agent.tools.patch_manager import (
 
 class StructuredPatchError(ValueError):
     pass
+
+
+_write_lock = Lock()
 
 
 class PatchOperationPayload(BaseModel):
@@ -58,6 +64,7 @@ class StructuredPatchResult(BaseModel):
     summary: str
     previews: list[PatchPreview]
     changes: list[str]
+    dependency_notes: list[str] = Field(default_factory=list)
 
 
 class StructuredPatchApplier:
@@ -90,10 +97,26 @@ class StructuredPatchApplier:
         return patch
 
     def preview(self, patch: StructuredPatchPayload) -> list[PatchPreview]:
+        previews, _ = self._simulate(patch)
+        return previews
+
+    def _simulate(self, patch: StructuredPatchPayload) -> tuple[list[PatchPreview], dict[Path, tuple[str | None, str]]]:
         previews: list[PatchPreview] = []
+        files: dict[Path, tuple[str | None, str]] = {}
         for operation in patch.operations:
-            before = self._read_existing(operation.path)
+            path = self.editor.resolve_path(operation.path)
+            relative = path.relative_to(self.editor.project_root)
+            if relative in files:
+                original, before = files[relative]
+                exists = True
+            else:
+                original = self._read_existing(relative)
+                exists = original is not None
+                before = original or ""
             after = self._after_content(before, operation)
+            if exists and operation.operation == FileOperationType.CREATE:
+                after = before
+            files[relative] = (original, after)
             diff = "\n".join(
                 difflib.unified_diff(
                     before.splitlines(),
@@ -105,28 +128,47 @@ class StructuredPatchApplier:
             )
             previews.append(
                 PatchPreview(
-                    path=operation.path,
+                    path=relative.as_posix(),
                     operation=operation.operation,
                     diff=diff,
                 )
             )
-        return previews
+        return previews, files
 
     def apply(self, patch: StructuredPatchPayload) -> StructuredPatchResult:
-        previews = self.preview(patch)
-        file_operations = [
-            FileOperation(
-                operation=operation.operation,
-                path=Path(operation.path),
-                content=operation.content,
-            )
-            for operation in patch.operations
-        ]
-        changes = self.editor.apply_operations(file_operations)
+        previews, files = self._simulate(patch)
+        paths = [Path(preview.path) for preview in previews]
+        manifest_paths = {path: path for path in files if is_dependency_file(path)}
+        for op, target in zip(patch.operations, paths, strict=True):
+            declared = Path(op.path)
+            if is_dependency_file(declared):
+                manifest_paths[declared] = target
+        manifests = {target: files[target] for target in manifest_paths.values()}
+        notes = audit_dependencies({name: files[target] for name, target in manifest_paths.items()})
+        counts = Counter(paths)
+        file_operations = []
+        combined = set()
+        for path, op in zip(paths, patch.operations, strict=True):
+            if path in manifests and counts[path] > 1:
+                # Write only the checked final manifest, even for a sequence of appends.
+                if path in combined:
+                    continue
+                combined.add(path)
+                before, after = manifests[path]
+                kind = FileOperationType.CREATE if before is None else FileOperationType.REPLACE
+                file_operations.append(FileOperation(kind, path, after))
+            else:
+                file_operations.append(FileOperation(op.operation, path, op.content))
+        with _write_lock:
+            for path, (before, _) in manifests.items():
+                if self._read_existing(path) != before:
+                    raise DependencyAuditError(f"{path} changed during the dependency audit. Retry with the current file.")
+            changes = self.editor.apply_operations(file_operations)
         return StructuredPatchResult(
             summary=patch.summary,
             previews=previews,
             changes=[self._change_text(change) for change in changes],
+            dependency_notes=notes,
         )
 
     def parse_preview_apply(self, model_output: str) -> StructuredPatchResult:
@@ -154,11 +196,11 @@ class StructuredPatchApplier:
             raise ValueError("No JSON object found")
         return json.loads(stripped[start : end + 1])
 
-    def _read_existing(self, path: str) -> str:
+    def _read_existing(self, path: Path) -> str | None:
         try:
             return self.editor.read_text(path)
         except FileNotFoundError:
-            return ""
+            return None
 
     def _after_content(self, before: str, operation: PatchOperationPayload) -> str:
         if operation.operation in {FileOperationType.CREATE, FileOperationType.REPLACE}:

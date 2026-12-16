@@ -1,10 +1,12 @@
 from pathlib import Path
+import json
 
 from coding_agent.config import AgentConfig, AppConfig, AppSettings
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
 from coding_agent.orchestrator.graph import AgentLoop
 from coding_agent.tools.model_clients import HealthCheck, ModelResponse
+from coding_agent.tools.dep_auditor import DependencyAuditError
 
 
 class FakeClient:
@@ -162,3 +164,32 @@ def test_agent_loop_escalates_repeated_failures(tmp_path):
     assert len(router.local_client.calls) == 2
     assert len(router.claude_client.calls) == 1
     assert result.unresolved_report is not None
+
+
+def test_dependency_rejection_reaches_fixer_and_allows_corrected_patch(tmp_path, monkeypatch):
+    def patch(version):
+        return json.dumps({"operations": [
+            {"operation": "create", "path": "requirements.txt", "content": f"demo=={version}\n"}
+        ]})
+
+    class DependencyRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            return ModelResponse("ollama", "test", patch(1))
+
+    def check(manifests):
+        if "demo==1" in manifests[Path("requirements.txt")][1]:
+            raise DependencyAuditError("demo 1 affected by TEST-1")
+        return []
+
+    monkeypatch.setattr("coding_agent.tools.structured_patch.audit_dependencies", check)
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"), agent=AgentConfig(max_iterations=1))
+    router = DependencyRouter(patch(2))
+    loop = AgentLoop(config, tmp_path, router=router, tester=PassingTester(), reviewer=PassingReviewer())
+    blocked = loop.run("build a demo")
+    assert blocked.status == "failed" and "TEST-1" in blocked.unresolved_report
+    assert blocked.git_events == [] and not (tmp_path / "requirements.txt").exists()
+    config.agent.max_iterations = 2
+    fixed = loop.run("build a demo")
+    assert fixed.status == "passed" and fixed.iterations == 2
+    assert "TEST-1" in router.local_client.calls[0]
+    assert (tmp_path / "requirements.txt").read_text() == "demo==2\n"
