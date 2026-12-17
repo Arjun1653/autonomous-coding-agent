@@ -140,13 +140,14 @@ def test_agent_loop_full_audit_writes_audit_report(tmp_path):
         reviewer=PassingReviewer(),
     )
 
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.audit_report is not None
     assert result.audit_report_path is not None
     assert result.audit_report_path.exists()
     assert result.status == "passed"
     assert result.iterations == result.audit_report.clean_passes == 2
+    assert len(loop.router.claude_client.calls) == 1
     assert result.delivery.changed_files == result.fix_attempts == []
 
 
@@ -159,7 +160,7 @@ def audit_loop(tmp_path, scans, fix, limit):
     )
     router = FakeRouter()
     router.local_client.responses = [fix]
-    auditor = AuditorNode(FakeClient("ollama", "scanner", scans), router.claude_client)
+    auditor = AuditorNode(FakeClient("ollama", "scanner", scans), FakeClient("ollama", "cross-scanner", [CLEAN]))
     return AgentLoop(config=config, project_root=tmp_path, router=router, auditor=auditor,
                      tester=PassingTester(), reviewer=PassingReviewer())
 
@@ -173,7 +174,7 @@ def test_stopping_mid_audit_delivers_partial_findings(tmp_path):
             loop.control.request_stop()
 
     loop.control = TaskControl(stop_after_first_file)
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.status == "stopped"
     assert result.audit_report.files_scanned == 1
@@ -184,7 +185,7 @@ def test_stopping_mid_audit_delivers_partial_findings(tmp_path):
 
 def test_audit_fixes_real_file_then_confirms_with_two_full_scans(tmp_path):
     loop = audit_loop(tmp_path, [BUG, CLEAN, CLEAN], FIX, 3)
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert "Addition subtracts." in loop.router.local_client.calls[0]
     assert "return a - b" in loop.router.local_client.calls[0]
@@ -205,7 +206,7 @@ def test_audit_fixes_real_file_then_confirms_with_two_full_scans(tmp_path):
 @pytest.mark.parametrize("patch", [FIX, "malformed patch"])
 def test_audit_at_cap_returns_open_finding_and_records_invalid_patch(tmp_path, patch):
     loop = audit_loop(tmp_path, [BUG], patch, 2)
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.status == result.delivery.status == "failed"
     assert result.verification.passed == (patch == FIX)
@@ -220,7 +221,7 @@ def test_audit_at_cap_returns_open_finding_and_records_invalid_patch(tmp_path, p
 def test_audit_restarts_clean_streak_when_cross_file_finding_appears(tmp_path):
     loop = audit_loop(tmp_path, [CLEAN], FIX, 3)
     loop.auditor.cross_file_client.responses = [CLEAN, BUG, CLEAN]
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.fix_attempts == [FIX]
     assert result.status == "failed"
@@ -231,7 +232,7 @@ def test_audit_restarts_clean_streak_when_cross_file_finding_appears(tmp_path):
 
 def test_incomplete_rescan_preserves_last_known_finding(tmp_path):
     loop = audit_loop(tmp_path, [BUG, "invalid JSON"], FIX, 3)
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.fix_attempts == [FIX]
     assert result.status == "failed"
@@ -245,7 +246,7 @@ def test_audit_rescans_files_created_by_the_patch(tmp_path):
     patch = json.loads(FIX)
     patch["operations"].append({"operation": "create", "path": "helper.py", "content": "VALUE = 2\n"})
     loop = audit_loop(tmp_path, [BUG, CLEAN], json.dumps(patch), 3)
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.status == "passed"
     assert result.audit_report.files_scanned == 2
@@ -263,7 +264,7 @@ def test_clean_audit_still_requires_passing_verification(tmp_path):
             ])
 
     loop.tester = FailingTester()
-    result = loop.run("debug this")
+    result = loop.approve(loop.run("debug this").session_id)
 
     assert result.status == "failed"
     assert result.audit_report.clean_passes == 1

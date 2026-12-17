@@ -45,10 +45,15 @@ class FakeNoPrefsClient:
         return HealthCheck(self.provider, True, "ok")
 
 
+class FakeFinalClient(FakeNoPrefsClient):
+    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
+        return ModelResponse("claude", "fake", '{"passed":true,"summary":"Accepted","findings":[]}')
+
+
 class FakeRouter:
     def __init__(self) -> None:
         self.local_client = FakeNoPrefsClient()
-        self.claude_client = FakeNoPrefsClient()
+        self.claude_client = FakeFinalClient()
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
         return ModelResponse(
@@ -211,7 +216,7 @@ def test_agent_loop_extracts_preferences_on_pass(tmp_path):
         memory_store=store,
         preference_memory=mem,
     )
-    result = loop.run("build a Python REST API")
+    result = loop.approve(loop.run("build a Python REST API").session_id)
     assert result.status == "passed"
     # Memory should now contain preference records
     records = store.search("language Python")

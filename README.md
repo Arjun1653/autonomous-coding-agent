@@ -1,24 +1,16 @@
 # Autonomous Coding Agent
 
-Autonomous Coding Agent is a Python tool for inspecting repositories, making code changes, and running tests and review checks. It has a terminal interface and a browser UI. By default, routine requests use Qwen2.5-Coder 7B through Ollama, and selected requests use Claude through the Anthropic API.
+Autonomous Coding Agent is a Python tool for inspecting repositories, planning and implementing approved changes, and verifying the result. It has a terminal interface and a browser UI. Ollama handles local work, and Claude reviews the finished changes once before delivery.
 
 ---
 
 ## How It Works
 
-Both interfaces accept plain-language edits and read-only questions. The editing loop parses requirements and constraints, plans the task, applies a structured patch, and runs tests, static analysis, and four model review passes. Python tasks also run mutation testing and coverage by default. Failed checks go back to the fixer until the iteration limit. Accepted deliveries include a ZIP under `app.output_dir` with changed files, project docs and tests, a diff, and verification results. Full audits include the audit report.
+Both interfaces accept plain-language tasks and read-only questions. For a coding task, the agent proposes the scope and plan and waits for approval before editing or running checks. You can revise the plan as often as needed. After approval, the agent applies structured patches and runs tests, static analysis, and four local review passes. Python tasks also run mutation testing and coverage by default. Ollama retries failed checks until they pass or the configured iteration limit is reached.
 
 ### Model Routing
 
-The default `auto` route uses Qwen2.5-Coder 7B through Ollama for ordinary chat and generation. It selects Claude when the user's request contains `architecture`, `security`, `audit`, `threat`, `performance review` or `security review`. Filename-like tokens are stripped before matching. Automatic chat retries with Ollama if the Claude call fails.
-
-| Route at loop startup | Chat and generation | Four review passes | Fixes and per-file audit | Escalated fixes and cross-file audit |
-|---|---|---|---|---|
-| `auto` | Request-based | Ollama for requirements and logic, Claude for security and performance | Ollama | Claude |
-| `ollama` | Ollama | Ollama | Ollama | Ollama |
-| `claude` | Claude | Claude | Ollama | Claude |
-
-In an open terminal, `route` changes chat and subsequent coding tasks. The `ollama` route keeps parsing and planning local and uses Ollama for generation, fixes, and review. In `auto`, the agent uses Claude for intent and design when an API key is configured and falls back to built-in parsing and planning rules if needed. Web tasks use the tab's settings.
+Ollama handles chat, planning, code generation, audits, local review, and every retry. After local verification passes, the agent sends Claude one request with the approved scope, final diff, and a summary of the checks. If Claude accepts, the agent writes a delivery ZIP under `app.output_dir` with changed files, docs, tests, the diff, and both verification reports. Full audits also include the audit report. If Claude rejects the result or the request fails, the agent reports the outcome and leaves the edits available in the workspace for inspection. A task that fails local checks uses zero Claude calls.
 
 ---
 
@@ -31,7 +23,7 @@ In an open terminal, `route` changes chat and subsequent coding tasks. The `olla
    ollama pull qwen2.5-coder:7b
    ```
 
-3. **Anthropic API key** for routes that call Claude — [console.anthropic.com](https://console.anthropic.com)
+3. **Anthropic API key** for the single final review — [console.anthropic.com](https://console.anthropic.com)
    ```powershell
    $env:ANTHROPIC_API_KEY = "sk-ant-..."
    ```
@@ -88,7 +80,7 @@ python main.py --interface web
 # Opens at http://localhost:7860
 ```
 
-In the browser, open **Settings** to change the iteration limit or [model route](#model-routing). **Apply** saves your choices for later tasks in that project and tab, including after a refresh. Choose **Use defaults**, then **Apply**, to restore the server settings for the tab.
+In the browser, open **Settings** to change the iteration limit. **Apply** saves your choice for later tasks in that project and tab, including after a refresh. Choose **Use defaults**, then **Apply**, to restore the server setting for the tab.
 
 ### Full CLI reference
 
@@ -108,7 +100,7 @@ python main.py [OPTIONS]
 
 The terminal indexes the selected project at startup. Ask “Where is model routing implemented?” to inspect the repository using file listing, file reads, text search, project-memory search and Git status. Use `index` to refresh the index after external edits.
 
-Enter `add pagination to the users endpoint` for an edit or `debug this` for a full audit. `loop <task>` explicitly starts the editing workflow. While a task runs, `status` shows the current stage, `stop` pauses at the next safe step, and `instead, <task>` stops the current task before starting the replacement. `skip the performance pass this time` changes subsequent reviews in the current interface session. `roll back the last change` reverts the latest accepted agent commit when the Git working tree is clean.
+Enter `add pagination to the users endpoint` for an edit or `debug this` for a full audit. `loop <task>` explicitly requests a proposal. Review the scope and plan, then type `approve` or select **Approve plan** in the browser. Reply with changes to request a revised proposal. While a task runs, `status` shows the current stage, `stop` pauses at the next safe step, and `instead, <task>` stops the current task and proposes a replacement. `skip the performance pass this time` changes subsequent local reviews in the current interface session. `roll back the last change` reverts the latest accepted agent commit when the Git working tree is clean.
 
 After a terminal loop finishes, ask “Which files changed?” Chat can use its recent loop summaries and tool observations, including observations made before switching providers. `clear` starts a fresh terminal conversation. Persisted project preferences and decisions remain available.
 
@@ -117,14 +109,15 @@ After a terminal loop finishes, ask “Which files changed?” Chat can use its 
 | Command | Description |
 |---------|-------------|
 | `health` | Check the local Ollama model and Claude API key configuration |
-| `route` | Display the current route. Set it with `route auto`, `route ollama` or `route claude`. |
+| `route` | Show which model handles local work and final review |
 | `clear` | Clear the terminal conversation, tool observations and loop summaries. |
 | `parse <text>` | Show detected mode and task structure |
 | `plan <text>` | Show the deterministic execution plan |
 | `index` | Scan and index the current project into memory |
 | `checks` | Run all available test and static-analysis tools |
 | `review <text>` | Run all 4 review passes on a piece of code |
-| `loop <text>` | Run the full agent loop end-to-end |
+| `loop <text>` | Draft a scope and plan for approval |
+| `approve` | Start work on the displayed plan |
 | `docker` | Show Docker sandbox availability and image status |
 | `memory search <query>` | Retrieve matching memory records |
 | `reject <approach> \| <reason>` | Store a rejection entry in memory |
@@ -140,9 +133,8 @@ Edit `config.yaml` to change these defaults.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `agent.max_iterations` | `10` | Max fix attempts before escalating to user |
-| `agent.generation_route` | `auto` | Default generation routing (`auto`, `ollama`, or `claude`) |
 | `agent.audit_clean_passes_required` | `2` | Consecutive clean scans to complete an audit |
-| `agent.repeated_fix_escalation_count` | `3` | Failures on the same issue before escalating to Claude |
+| `agent.repeated_fix_escalation_count` | `3` | Repeated failures before the loop flags a retry as escalated locally |
 | `models.local_model` | `qwen2.5-coder:7b` | Ollama model name |
 | `models.claude_model` | `claude-sonnet-4-6` | Claude model |
 | `models.claude_prompt_caching` | `true` | Enable Anthropic prompt caching for Claude chat and generation |
@@ -184,12 +176,12 @@ A full audit scans indexed files and checks for issues across files. After a fix
 
 ## Code Review
 
-| Pass | Focus | Model in automatic routing |
+| Pass | Focus | Model |
 |------|-------|-------|
 | 1 | Requirements and edge cases | Qwen (local) |
 | 2 | Logic and control flow | Qwen (local) |
-| 3 | Security and safety | Claude |
-| 4 | Performance and robustness | Claude |
+| 3 | Security and safety | Qwen (local) |
+| 4 | Performance and robustness | Qwen (local) |
 
 The reviewer receives output from the tests and static analysis tools available in the workspace. Supported tools include Ruff, mypy, Bandit, Semgrep, ESLint, and TypeScript's `tsc`.
 
@@ -217,7 +209,7 @@ Structured patches can create, replace, and append to files within the selected 
 
 For a task that starts with a clean Git working tree, the agent saves applied versions under `refs/coding-agent/checkpoints/<session_id>` and commits accepted changes to the current branch. The session log includes the ID and the outcome of each checkpoint.
 
-Claude requests send prompt context to Anthropic. Dependency checks send package names and available versions to OSV.
+The final review sends the approved scope, final diff, and verification summary to Anthropic. Dependency checks send package names and available versions to OSV.
 
 ### Dependency advisory checks
 

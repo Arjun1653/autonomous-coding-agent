@@ -209,8 +209,8 @@ def test_web_settings_are_validated_and_applied_per_task(tmp_path, monkeypatch):
         assert 'required value="7"' in client.get("/").text
         requests = [
             ({"settings": {"max_iterations": 2, "generation_route": "ollama"}}, (2, "ollama", "ollama")),
-            ({"settings": {"generation_route": "claude"}}, (7, "claude", "claude")),
-            ({}, (7, "ollama", "claude")),
+            ({"settings": {"generation_route": "claude"}}, (7, "ollama", "ollama")),
+            ({}, (7, "ollama", "ollama")),
         ]
         tasks = []
         for overrides, expected in requests:
@@ -226,7 +226,7 @@ def test_web_settings_are_validated_and_applied_per_task(tmp_path, monkeypatch):
         for invalid in [{"max_iterations": 0}, {"max_iterations": True}, {"generation_route": "unknown"},
                         {"ollama_base_url": "unexpected"}]:
             assert client.post("/tasks", json={"query": "task", "settings": invalid}).status_code == 422
-    assert config.agent.max_iterations == 7 and config.agent.generation_route == "auto"
+    assert config.agent.max_iterations == 7 and config.agent.generation_route == "ollama"
 
 
 def test_running_web_task_accepts_status_and_stop(tmp_path, monkeypatch):
@@ -264,3 +264,78 @@ def test_running_web_task_accepts_status_and_stop(tmp_path, monkeypatch):
         finally:
             continue_task.set()
         assert '"status": "stopped"' in client.get(f"/stream/{task_id}").text
+
+
+def test_web_approval_gates_writes_and_one_claude_request(tmp_path, monkeypatch, requests_mock):
+    import json
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from coding_agent.config import AppConfig, MemoryConfig, ToolsConfig
+    from coding_agent.interface.web_ui import _make_app
+    from coding_agent.nodes.tester import CheckSummary, TesterNode, VerificationSummary
+
+    def verify(tester, root):
+        assert (root / "app.py").is_file()
+        return VerificationSummary(tests=[CheckSummary(name="test", passed=True, skipped=False, detail="ok")])
+
+    def ollama_response(request, context):
+        prompt = request.json()["prompt"]
+        if "Extract the coding task" in prompt:
+            response = {"mode": "greenfield", "summary": "Build the app", "requirements": ["Create app.py"],
+                        "constraints": ["Use no dependencies"], "clarification_question": None}
+        elif "Design a concise implementation plan" in prompt:
+            return {"response": "Create app.py and verify it."}
+        elif "implement the requested changes" in prompt:
+            response = {"operations": [{"operation": "create", "path": "app.py", "content": "value = 1\n"}]}
+        else:
+            response = {"passed": True, "summary": "Local checks passed", "findings": []}
+        return {"response": json.dumps(response)}
+
+    def claude_response(request, context):
+        body = request.json()
+        assert body["max_tokens"] <= 1024
+        evidence = json.loads(body["messages"][0]["content"])
+        assert "+value = 1" in evidence["final_diff"]
+        assert len(evidence["local_reviews"]) == 4
+        return {"content": [{"type": "text", "text": '{"passed":true,"summary":"Accepted","findings":[]}'}]}
+
+    monkeypatch.setattr(TesterNode, "run", verify)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    local = requests_mock.post("http://localhost:11434/api/generate", json=ollama_response)
+    claude = requests_mock.post("https://api.anthropic.com/v1/messages", json=claude_response)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = AppSettings(
+        app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"),
+        tools=ToolsConfig(use_docker_sandbox=False, git_auto_commit=False),
+        memory=MemoryConfig(enabled=False),
+    )
+
+    def send(client, query, proposal_id=None):
+        payload = {"query": query, "conversation": "approval-test", "proposal_id": proposal_id,
+                   "settings": {"generation_route": "claude"}}
+        task_id = client.post("/tasks", json=payload).json()["task_id"]
+        stream = client.get(f"/stream/{task_id}")
+        events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "done", events
+        return task_id, events[-1]["result"]
+
+    with TestClient(_make_app(config, project)) as client:
+        _, first = send(client, "Build an app")
+        _, revised = send(client, "Use no dependencies", first["session_id"])
+        assert revised["status"] == "awaiting_approval"
+        assert "Use no dependencies" in revised["unresolved_report"]
+        assert revised["session_id"] != first["session_id"]
+        assert local.call_count == 4 and claude.call_count == 0
+        assert not (project / "app.py").exists()
+        _, stale = send(client, "approve", first["session_id"])
+        assert "current plan" in stale["message"]
+        assert claude.call_count == 0
+        task_id, result = send(client, "approve", revised["session_id"])
+        assert result["status"] == "passed"
+        assert result["delivery"]["final_review"]["status"] == "passed"
+        assert client.get(f"/tasks/{task_id}/delivery").status_code == 200
+        send(client, "approve", revised["session_id"])
+        assert claude.call_count == 1

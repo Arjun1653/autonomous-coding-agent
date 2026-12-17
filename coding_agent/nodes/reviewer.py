@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from coding_agent.config import AppSettings
 from coding_agent.orchestrator.state import TaskSpec
-from coding_agent.tools.model_clients import ClaudeClient, ModelClient, ModelResponse, OllamaClient, generate_json
+from coding_agent.tools.model_clients import ModelClient, ModelResponse, OllamaClient, generate_json
 
 
 class ReviewPass(StrEnum):
@@ -65,11 +65,9 @@ class ReviewerNode:
         self,
         config: AppSettings,
         local_client: ModelClient | None = None,
-        claude_client: ModelClient | None = None,
     ) -> None:
         self.config = config
         self.local_client = local_client or OllamaClient(config.models)
-        self.claude_client = claude_client or ClaudeClient(config.models)
 
     def run(
         self,
@@ -100,7 +98,7 @@ class ReviewerNode:
         test_output: str,
         static_analysis_output: str,
     ) -> ReviewPassResult:
-        client = self._client_for_pass(review_pass)
+        client = self.local_client
         prompt = self._build_prompt(
             review_pass,
             task,
@@ -116,15 +114,6 @@ class ReviewerNode:
                 summary=f"Review provider failed: {str(exc)[:300]}",
             )
         return self._parse_response(review_pass, response)
-
-    def _client_for_pass(self, review_pass: ReviewPass) -> ModelClient:
-        if self.config.agent.generation_route == "ollama":
-            return self.local_client
-        if self.config.agent.generation_route == "claude":
-            return self.claude_client
-        if review_pass in {ReviewPass.REQUIREMENTS, ReviewPass.LOGIC}:
-            return self.local_client
-        return self.claude_client
 
     def _system_prompt(self, review_pass: ReviewPass) -> str:
         return (

@@ -9,11 +9,10 @@ from rich.panel import Panel
 from coding_agent.config import AppSettings
 from coding_agent.memory.decision_log import DecisionLog
 from coding_agent.memory.project_index import ProjectIndexer
-from coding_agent.nodes.planner import PlannerNode
-from coding_agent.nodes.reviewer import ReviewerNode
+from coding_agent.nodes.planner import PlannerNode, revise_proposal
 from coding_agent.nodes.tester import TesterNode
 from coding_agent.orchestrator.chat_agent import ChatAgent
-from coding_agent.orchestrator.graph import AgentLoop
+from coding_agent.orchestrator.graph import AgentLoop, AgentLoopResult
 from coding_agent.orchestrator.intent_parser import IntentParser, is_task_request
 from coding_agent.orchestrator.router import ModelRouter
 from coding_agent.orchestrator.session_context import SessionContext
@@ -45,7 +44,7 @@ class TerminalUI:
             run_mutation=config.tools.mutation_testing,
             run_coverage=config.tools.mutation_testing,
         )
-        self.reviewer = ReviewerNode(config)
+        self.reviewer = self.loop.reviewer
         self.docker = DockerSandbox(self.project_root)
         self.chat_agent = ChatAgent(
             config=config,
@@ -60,6 +59,7 @@ class TerminalUI:
         self._last_result = None
         self._last_audit_report: Path | None = None
         self._clarification: str | None = None
+        self._proposal: AgentLoopResult | None = None
 
     def run(self) -> None:
         self.console.print(Panel.fit(
@@ -73,7 +73,7 @@ class TerminalUI:
                 f"[dim]Indexed {len(index.files)} files in {self.project_root.name}.[/dim]"
             )
         self.console.print(
-            "Commands: [bold]health[/bold] · [bold]route <auto|ollama|claude>[/bold] · "
+            "Commands: [bold]health[/bold] · [bold]approve[/bold] · [bold]stop[/bold] · "
             "[bold]parse <text>[/bold] · [bold]plan <text>[/bold] · "
             "[bold]index[/bold] · [bold]checks[/bold] · [bold]review <text>[/bold] · "
             "[bold]loop <text>[/bold] · [bold]memory search <query>[/bold] · "
@@ -100,6 +100,8 @@ class TerminalUI:
                 return
 
             action, detail = task_instruction(user_input)
+            if self._worker and (self._proposal or self._clarification):
+                self._worker.join()
             if action == "skip_performance":
                 self.config.agent.skip_performance_review = True
                 self.console.print("Performance review will be skipped on subsequent review passes this session.")
@@ -130,7 +132,26 @@ class TerminalUI:
 
             if action == "stop":
                 self._clarification = None
-                self.console.print("There is no running task.")
+                message = "Plan cancelled." if self._proposal else "There is no running task."
+                self._proposal = None
+                self.console.print(message)
+                continue
+
+            if action == "approve":
+                if self._proposal is None:
+                    self.console.print("There is no plan awaiting approval.")
+                else:
+                    proposal, self._proposal = self._proposal, None
+                    self._start_task(proposal.task.raw_input, approval_id=proposal.session_id)
+                continue
+
+            if self._proposal is not None:
+                if action == "status":
+                    self.console.print(self._proposal.unresolved_report, markup=False)
+                else:
+                    proposal, self._proposal = self._proposal, None
+                    revised = detail if action == "redirect" else revise_proposal(proposal.task, proposal.plan, user_input)
+                    self._start_task(revised)
                 continue
 
             if lower == "show me the audit report":
@@ -184,14 +205,7 @@ class TerminalUI:
                 continue
 
             if lower == "route" or lower.startswith("route "):
-                mode = lower[5:].strip()
-                if not mode:
-                    self.console.print(f"Current generation route: [bold]{self.config.agent.generation_route}[/bold]")
-                elif mode in {"auto", "ollama", "claude"}:
-                    self.config.agent.generation_route = mode  # type: ignore[assignment]
-                    self.console.print(f"[green]Generation route set to: {mode}[/green]")
-                else:
-                    self.console.print("[yellow]Usage: route <auto|ollama|claude>[/yellow]")
+                self.console.print("Ollama handles local work. Claude reviews locally verified work once before delivery.")
                 continue
 
             if lower == "checks":
@@ -251,7 +265,7 @@ class TerminalUI:
             except Exception as exc:
                 self.console.print(f"[bold red]Agent error> [/bold red]{exc}")
 
-    def _start_task(self, query: str, previous: Thread | None = None) -> None:
+    def _start_task(self, query: str, previous: Thread | None = None, approval_id: str | None = None) -> None:
         from coding_agent.interface.web_ui import _event_to_message
 
         def progress(event: str, payload: dict) -> None:
@@ -267,14 +281,17 @@ class TerminalUI:
                 previous.join()
             try:
                 self.loop.control = control
-                result = self.loop.run(query)
-                self._last_result = result
+                result = self.loop.approve(approval_id) if approval_id else self.loop.run(query)
                 if result.audit_report_path:
                     self._last_audit_report = result.audit_report_path
-                if result.status == "clarification":
+                if result.status == "awaiting_approval":
+                    self._proposal = result
+                    self.console.print(result.unresolved_report, markup=False)
+                elif result.status == "clarification":
                     self._clarification = query
                     self.console.print(result.unresolved_report, markup=False)
                 else:
+                    self._last_result = result
                     self.console.print(result.model_dump(mode="json"))
             except Exception as exc:
                 self.console.print(f"Agent error: {exc}", markup=False)

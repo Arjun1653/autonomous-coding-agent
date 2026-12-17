@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from coding_agent.config import AppSettings, GenerationRoute
 from coding_agent.memory.chroma_store import ChromaStore
+from coding_agent.nodes.planner import revise_proposal
 from coding_agent.orchestrator.chat_agent import ChatAgent
 from coding_agent.orchestrator.graph import AgentLoop, AgentLoopResult
 from coding_agent.orchestrator.intent_parser import is_task_request
@@ -37,6 +38,7 @@ class BrowserSession:
     last_audit_report: Path | None = None
     clarification: str | None = None
     skip_performance: bool = False
+    proposal: tuple[AgentLoop, AgentLoopResult] | None = None
 
 
 _CHAT_HTML = """\
@@ -130,13 +132,6 @@ _CHAT_HTML = """\
     <label>Maximum iterations
       <input id="settings-iterations" type="number" min="1" max="9007199254740991" step="1" required value="__MAX_ITERATIONS__">
     </label>
-    <label>Code generation model
-      <select id="settings-route" data-default="__GENERATION_ROUTE__">
-        <option value="auto">Automatic routing</option>
-        <option value="ollama">Ollama (local)</option>
-        <option value="claude">Claude</option>
-      </select>
-    </label>
     <div class="settings-actions">
       <button type="button" id="settings-reset">Use defaults</button>
       <button type="button" id="settings-cancel" class="secondary">Cancel</button>
@@ -167,26 +162,23 @@ const statusText = document.getElementById('status-text');
 
 let currentEventSource = null;
 let currentTaskId = null;
+let proposalId = null;
 let redirectQuery = '';
 let busy = false;
 const conversation = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 
 const settingsDialog = document.getElementById('settings-dialog');
 const iterationsInput = document.getElementById('settings-iterations');
-const routeInput = document.getElementById('settings-route');
 const storageKey = 'agent-session-settings:__PROJECT_KEY__';
 let settings = {};
 try {
   const saved = JSON.parse(sessionStorage.getItem(storageKey)) || {};
   if (Number.isSafeInteger(saved.max_iterations) && saved.max_iterations >= 1)
     settings.max_iterations = saved.max_iterations;
-  if (Array.from(routeInput.options).some(option => option.value === saved.generation_route))
-    settings.generation_route = saved.generation_route;
 } catch { /* Tab settings still work when browser storage is unavailable. */ }
 
 function fillSettings(values) {
   iterationsInput.value = values.max_iterations ?? iterationsInput.defaultValue;
-  routeInput.value = values.generation_route ?? routeInput.dataset.default;
 }
 
 document.getElementById('settings-open').onclick = () => {
@@ -200,8 +192,6 @@ document.getElementById('settings-form').onsubmit = event => {
   settings = {};
   if (iterationsInput.valueAsNumber !== Number(iterationsInput.defaultValue))
     settings.max_iterations = iterationsInput.valueAsNumber;
-  if (routeInput.value !== routeInput.dataset.default)
-    settings.generation_route = routeInput.value;
   try { sessionStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
   settingsDialog.close();
 };
@@ -277,7 +267,7 @@ function sendMessage() {
   fetch('/tasks', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({query: text, settings, conversation})
+    body: JSON.stringify({query: text, settings, conversation, proposal_id: proposalId})
   }).then(r => {
     if (!r.ok) return r.text().then(t => Promise.reject(new Error(r.status + ': ' + t)));
     return r.json();
@@ -299,8 +289,9 @@ function sendMessage() {
       updateMessage(agentId, buffer);
     } else if (data.type === 'done') {
       const r = data.result;
-      let summary = r.message || `Status: ${r.status}\\nIterations: ${r.iterations}`;
-      if (r.unresolved_report) summary += '\\n\\n' + r.unresolved_report;
+      const awaitingApproval = r.status === 'awaiting_approval';
+      let summary = awaitingApproval ? r.unresolved_report : r.message || `Status: ${r.status}\\nIterations: ${r.iterations}`;
+      if (r.unresolved_report && !awaitingApproval) summary += '\\n\\n' + r.unresolved_report;
       if (r.delivery?.notes?.length && r.status === 'passed') summary += '\\n\\n' + r.delivery.notes.join('\\n');
       if (r.dependency_notes?.length) summary += '\\n\\n' + r.dependency_notes.join('\\n');
       if (r.audit_report) {
@@ -308,6 +299,21 @@ function sendMessage() {
       }
       buffer = summary;
       updateMessage(agentId, buffer);
+      if (awaitingApproval) {
+        const shownPlan = r.session_id;
+        proposalId = shownPlan;
+        const button = document.createElement('button');
+        button.className = 'secondary';
+        button.textContent = 'Approve plan';
+        button.addEventListener('click', () => {
+          if (busy || proposalId !== shownPlan) return;
+          input.value = 'approve';
+          sendMessage();
+        });
+        agentDiv.querySelector('.bubble').appendChild(button);
+      } else if (r.status || r.clear_proposal) {
+        proposalId = null;
+      }
       const diffs = r.patch_diffs?.length ? r.patch_diffs : r.patch_events;
       if (diffs?.length) {
         const link = document.createElement('a');
@@ -329,7 +335,7 @@ function sendMessage() {
       }
       busy = false;
       currentTaskId = null;
-      setStatus(false, 'Ready');
+      setStatus(false, awaitingApproval ? 'Awaiting approval' : 'Ready');
       currentEventSource.close();
       startRedirect();
     } else if (data.type === 'error') {
@@ -397,7 +403,6 @@ def _make_app(config: AppSettings, project_root: Path):
     async def index():
         return (
             _CHAT_HTML.replace("__MAX_ITERATIONS__", str(config.agent.max_iterations))
-            .replace("__GENERATION_ROUTE__", config.agent.generation_route)
             .replace("__PROJECT_KEY__", project_key)
         )
 
@@ -405,6 +410,7 @@ def _make_app(config: AppSettings, project_root: Path):
     async def create_task(
         query: str = Body(default=""), settings: SessionSettings | None = Body(default=None),
         conversation: str | None = Body(default=None, max_length=100),
+        proposal_id: str | None = Body(default=None, max_length=100),
     ):
         task_config = config.model_copy(deep=True)
         if settings is not None:
@@ -412,12 +418,12 @@ def _make_app(config: AppSettings, project_root: Path):
         task_id = uuid.uuid4().hex
         progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         _tasks[task_id] = progress_queue
-        session = None
-        if conversation:
-            session = conversations.setdefault(conversation, BrowserSession())
-            conversations.move_to_end(conversation)
-            if len(conversations) > 100:
-                conversations.popitem(last=False)
+        interactive = bool(conversation)
+        conversation = conversation or uuid.uuid4().hex
+        session = conversations.setdefault(conversation, BrowserSession())
+        conversations.move_to_end(conversation)
+        if len(conversations) > 100:
+            conversations.popitem(last=False)
 
         def emit_progress(event_type: str, payload: dict) -> None:
             message = _event_to_message(event_type, payload)
@@ -427,20 +433,45 @@ def _make_app(config: AppSettings, project_root: Path):
         control = TaskControl(emit_progress)
         controls[task_id] = control, task_config, session
 
-        def done(message: str) -> None:
-            progress_queue.put({"type": "done", "result": {"message": message}})
+        def done(message: str, *, clear_proposal: bool = False) -> None:
+            progress_queue.put({"type": "done", "result": {"message": message, "clear_proposal": clear_proposal}})
 
         def run_loop():
             try:
                 with project_lock:
                     request = query.strip()
-                    if session is not None:
-                        action, _ = task_instruction(request)
-                        lower = request.lower().rstrip("?.!")
-                        if action == "skip_performance":
-                            session.skip_performance = True
-                            done("Performance review will be skipped for this browser session.")
+                    action, detail = task_instruction(request)
+                    lower = request.lower().rstrip("?.!")
+                    if action == "skip_performance":
+                        session.skip_performance = True
+                        done("Performance review will be skipped for this browser session.")
+                        return
+                    if action == "stop":
+                        session.clarification = None
+                        done("Plan cancelled." if session.proposal else "There is no running task.", clear_proposal=True)
+                        session.proposal = None
+                        return
+                    if action == "approve":
+                        pending = session.proposal
+                        if pending is None or pending[1].session_id != proposal_id:
+                            done("Approve the current plan using its approval button or proposal ID.")
                             return
+                        request_loop, proposal = pending
+                        session.proposal = None
+                        request_loop.control = control
+                        if session.skip_performance:
+                            request_loop.config.agent.skip_performance_review = True
+                        controls[task_id] = control, request_loop.config, session
+                        result = request_loop.approve(proposal.session_id)
+                    elif session.proposal is not None:
+                        _, proposal = session.proposal
+                        if action == "status":
+                            progress_queue.put({"type": "done", "result": _serialise_result(proposal)})
+                            return
+                        session.proposal = None
+                        request = detail if action == "redirect" else revise_proposal(proposal.task, proposal.plan, request)
+                        request_loop, result = draft(request)
+                    elif interactive:
                         if lower in {"rollback", "roll back the last change", "revert the last agent commit"}:
                             done(GitManager(project_root).revert_last_agent_commit())
                             return
@@ -452,43 +483,46 @@ def _make_app(config: AppSettings, project_root: Path):
                         if latest and lower in {"what files did you touch", "what did you change"}:
                             done("\n".join(latest.patch_diffs or latest.delivery.changed_files) or "No file changes.")
                             return
-                        if session.clarification is not None and action != "stop":
+                        if session.clarification is not None:
                             request = f"{session.clarification}\n\nUser clarification: {request}"
                             session.clarification = None
-                        elif action == "stop":
-                            session.clarification = None
-                            done("There is no running task.")
-                            return
                         elif not (is_task_request(request) or lower.startswith("loop ")):
-                            chat = ChatAgent(task_config, project_root, memory_store=memory_store, session_context=session.context)
+                            chat = ChatAgent(task_config, project_root, memory_store=memory_store,
+                                             session_context=session.context)
                             done(chat.respond(request).content)
                             return
                         if request.lower().startswith("loop "):
                             request = request[5:]
-                        if session.skip_performance:
-                            task_config.agent.skip_performance_review = True
-                    request_loop = AgentLoop(
-                        config=task_config, project_root=project_root, memory_store=memory_store,
-                        session_context=session.context if session else None, control=control,
-                    )
-                    result = request_loop.run(request)
-                    if session is not None:
-                        session.last_result = result
-                        if result.audit_report_path:
-                            session.last_audit_report = result.audit_report_path
+                        request_loop, result = draft(request)
+                    else:
+                        request_loop, result = draft(request)
+                    if isinstance(result, AgentLoopResult):
+                        if result.status == "awaiting_approval":
+                            session.proposal = (request_loop, result)
                         if result.status == "clarification":
                             session.clarification = request
-                    if isinstance(result, AgentLoopResult) and result.delivery.bundle_path:
-                        with delivery_lock:
-                            deliveries[task_id] = result.delivery.bundle_path.resolve()
-                            if len(deliveries) > 100:
-                                deliveries.popitem(last=False)
+                        if result.status not in {"awaiting_approval", "clarification"}:
+                            session.last_result = result
+                        if result.audit_report_path:
+                            session.last_audit_report = result.audit_report_path
+                        if result.delivery.bundle_path:
+                            with delivery_lock:
+                                deliveries[task_id] = result.delivery.bundle_path.resolve()
+                                if len(deliveries) > 100:
+                                    deliveries.popitem(last=False)
                 progress_queue.put({"type": "done", "result": _serialise_result(result)})
             except Exception as exc:
                 progress_queue.put({"type": "error", "message": str(exc)})
 
+        def draft(request: str) -> tuple[AgentLoop, AgentLoopResult]:
+            if session.skip_performance:
+                task_config.agent.skip_performance_review = True
+            loop = AgentLoop(config=task_config, project_root=project_root, memory_store=memory_store,
+                             session_context=session.context, control=control)
+            return loop, loop.run(request)
+
         threading.Thread(target=run_loop, daemon=True).start()
-        return {"task_id": task_id}
+        return {"task_id": task_id, "conversation": conversation}
 
     @app.post("/tasks/{task_id}/message")
     def message(task_id: str, text: str = Body(..., max_length=4000)):
@@ -562,6 +596,8 @@ def _event_to_message(event_type: str, payload: dict) -> str | None:
         "task_parsed": lambda p: f"Task parsed: {p.get('mode', '')} — {p.get('summary', '')}",
         "project_indexed": lambda p: f"Indexed {p.get('files', 0)} files ({', '.join(str(l) for l in p.get('languages', []))})",
         "plan_created": lambda p: f"Plan ready: {p.get('summary', '')}",
+        "plan_approved": lambda p: "Plan approved. Starting local work.",
+        "final_review_started": lambda p: "Local verification passed. Requesting the final Claude review…",
         "generation_started": lambda p: "Generating code…",
         "verification_started": lambda p: f"Running verification checks for iteration {p['iteration']}…",
         "review_started": lambda p: f"Running model review for iteration {p['iteration']}…",

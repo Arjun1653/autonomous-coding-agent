@@ -2,6 +2,8 @@ from pathlib import Path
 import json
 from zipfile import ZipFile
 
+import pytest
+
 from coding_agent.config import AgentConfig, AppConfig, AppSettings
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
@@ -30,7 +32,7 @@ class FakeClient:
 class FakeRouter:
     def __init__(self, fix_content: str = "fix it carefully") -> None:
         self.local_client = FakeClient("ollama", "qwen-test", fix_content)
-        self.claude_client = FakeClient("claude", "claude-test", "escalated fix")
+        self.claude_client = FakeClient("claude", "claude-test", '{"passed":true,"summary":"Accepted","findings":[]}')
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
         return ModelResponse(provider="ollama", model="qwen-test", content="generated approach")
@@ -98,7 +100,12 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
         reviewer=PassingReviewer(),
     )
 
-    result = loop.run("build a calculator")
+    proposal = loop.run("build a calculator")
+    assert proposal.status == "awaiting_approval"
+    assert "Proposed scope" in proposal.unresolved_report and "Proposed plan" in proposal.unresolved_report
+    assert not (tmp_path / "calculator.py").exists()
+    assert not loop.router.claude_client.calls
+    result = loop.approve(proposal.session_id)
 
     assert result.status == "passed"
     assert result.fix_attempts == []
@@ -107,13 +114,18 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
     with ZipFile(result.delivery.bundle_path) as bundle:
         assert {"project/calculator.py", "project/tests/test_calculator.py", "project/README.md"} <= set(bundle.namelist())
         assert b"+def add(a, b):" in bundle.read("changes.diff")
+        assert json.loads(bundle.read("final-review.json"))["status"] == "passed"
+    assert len(loop.router.claude_client.calls) == 1
+    with pytest.raises(ValueError, match="no longer awaiting approval"):
+        loop.approve(proposal.session_id)
+    assert len(loop.router.claude_client.calls) == 1
 
 
 def test_malformed_generation_cannot_pass_against_unchanged_workspace(tmp_path):
     config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"), agent=AgentConfig(max_iterations=1))
     loop = AgentLoop(config, tmp_path, router=FakeRouter(), tester=PassingTester(), reviewer=PassingReviewer())
 
-    result = loop.run("build a calculator")
+    result = loop.approve(loop.run("build a calculator").session_id)
 
     assert result.status == "failed"
     assert result.delivery.bundle_path is None
@@ -132,7 +144,7 @@ def test_stop_before_patch_keeps_workspace_unchanged(tmp_path):
         config, tmp_path, router=StoppingRouter(), tester=PassingTester(), reviewer=PassingReviewer(), control=control,
     )
 
-    result = loop.run("build an app")
+    result = loop.approve(loop.run("build an app").session_id)
 
     assert result.status == "stopped"
     assert not (tmp_path / "app.py").exists()
@@ -168,7 +180,7 @@ def test_agent_loop_requests_fix_plan_when_checks_fail(tmp_path):
         reviewer=PassingReviewer(),
     )
 
-    result = loop.run("build a calculator")
+    result = loop.approve(loop.run("build a calculator").session_id)
 
     assert result.status == "failed"
     assert result.fix_attempts == ["fix it carefully"]
@@ -195,16 +207,20 @@ def test_agent_loop_applies_structured_patch_when_fix_response_is_valid(tmp_path
         reviewer=PassingReviewer(),
     )
 
-    result = loop.run("build a calculator")
+    result = loop.approve(loop.run("build a calculator").session_id)
 
     assert (tmp_path / "calculator.py").read_text(encoding="utf-8") == (
         "def add(a, b):\n    return a + b\n"
     )
     assert result.status == "passed"
+    assert len(loop.router.local_client.calls) >= 1 and len(loop.router.claude_client.calls) == 1
+    entries = [json.loads(line)["event"] for line in result.log_path.read_text().splitlines()]
+    assert entries.index("plan_approved") < entries.index("generation_started")
+    assert entries.index("fix_attempted") < entries.index("final_review_started") < entries.index("delivery_created")
     assert any("create" in event and "calculator.py" in event for event in result.patch_events)
 
 
-def test_agent_loop_escalates_repeated_failures(tmp_path):
+def test_agent_loop_keeps_repeated_failures_local(tmp_path):
     config = AppSettings(
         app=AppConfig(logs_dir=tmp_path / "logs"),
         agent=AgentConfig(max_iterations=4, repeated_fix_escalation_count=3),
@@ -218,13 +234,72 @@ def test_agent_loop_escalates_repeated_failures(tmp_path):
         reviewer=PassingReviewer(),
     )
 
-    result = loop.run("build a calculator")
+    result = loop.approve(loop.run("build a calculator").session_id)
 
     assert result.status == "failed"
     assert len(result.fix_attempts) == 3
-    assert len(router.local_client.calls) == 2
-    assert len(router.claude_client.calls) == 1
+    assert len(router.local_client.calls) == 3
+    assert not router.claude_client.calls
     assert result.unresolved_report is not None
+
+
+def test_revision_requires_new_approval_and_final_rejection_blocks_delivery(tmp_path):
+    class PatchRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            return ModelResponse("ollama", "test", '{"operations":[{"operation":"create","path":"app.py","content":"value = 1"}]}')
+
+    router = PatchRouter()
+    router.claude_client.content = '{"passed":false,"summary":"Acceptance check failed","findings":[]}'
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"))
+    loop = AgentLoop(config, tmp_path, router=router, tester=PassingTester(), reviewer=PassingReviewer())
+    first = loop.run("Build an app")
+    revised = loop.run("Build an app without any dependencies")
+    assert revised.plan.constraints == ["without any dependencies"]
+    with pytest.raises(ValueError, match="no longer awaiting approval"):
+        loop.approve(first.session_id)
+    assert not (tmp_path / "app.py").exists()
+
+    result = loop.approve(revised.session_id)
+
+    assert result.status == "failed" and result.delivery.final_review.status == "rejected"
+    assert result.delivery.bundle_path is None and result.git_events == []
+    assert (tmp_path / "app.py").is_file()
+    assert len(router.claude_client.calls) == 1
+
+
+def test_terminal_approval_starts_the_displayed_plan(tmp_path, monkeypatch):
+    from coding_agent.interface.terminal_ui import TerminalUI
+
+    class PatchRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            return ModelResponse("ollama", "test", '{"operations":[{"operation":"create","path":"app.py","content":"value = 1"}]}')
+
+    project = tmp_path / "project"
+    project.mkdir()
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"))
+    terminal = TerminalUI(config, project)
+    router = PatchRouter()
+    terminal.loop = AgentLoop(config, project, router=router, tester=PassingTester(), reviewer=PassingReviewer())
+    monkeypatch.setattr(terminal, "_print_health_checks", lambda: None)
+    messages = []
+
+    def input_line(prompt):
+        if terminal._worker is None:
+            return "loop Build an app"
+        terminal._worker.join(timeout=5)
+        assert not terminal._worker.is_alive()
+        if terminal._proposal:
+            assert any(isinstance(message, str) and "Proposed scope" in message for message in messages)
+            assert not router.claude_client.calls
+            assert not (project / "app.py").exists()
+            return "approve"
+        assert (project / "app.py").is_file()
+        assert len(router.claude_client.calls) == 1
+        return "exit"
+
+    monkeypatch.setattr(terminal.console, "input", input_line)
+    monkeypatch.setattr(terminal.console, "print", lambda content, **kwargs: messages.append(content))
+    terminal.run()
 
 
 def test_dependency_rejection_reaches_fixer_and_allows_corrected_patch(tmp_path, monkeypatch):
@@ -246,11 +321,11 @@ def test_dependency_rejection_reaches_fixer_and_allows_corrected_patch(tmp_path,
     config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"), agent=AgentConfig(max_iterations=1))
     router = DependencyRouter(patch(2))
     loop = AgentLoop(config, tmp_path, router=router, tester=PassingTester(), reviewer=PassingReviewer())
-    blocked = loop.run("build a demo")
+    blocked = loop.approve(loop.run("build a demo").session_id)
     assert blocked.status == "failed" and "TEST-1" in blocked.unresolved_report
     assert blocked.git_events == [] and not (tmp_path / "requirements.txt").exists()
     config.agent.max_iterations = 2
-    fixed = loop.run("build a demo")
+    fixed = loop.approve(loop.run("build a demo").session_id)
     assert fixed.status == "passed" and fixed.iterations == 2
     assert "TEST-1" in router.local_client.calls[0]
     assert (tmp_path / "requirements.txt").read_text() == "demo==2\n"

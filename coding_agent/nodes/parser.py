@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from coding_agent.orchestrator.intent_parser import IntentParser
 from coding_agent.orchestrator.state import AgentState, OperatingMode
-from coding_agent.tools.model_clients import ModelClient
+from coding_agent.tools.model_clients import ModelClient, generate_json
 
 
 class ParsedIntent(BaseModel):
@@ -28,7 +28,8 @@ class ParserNode:
         task = self.intent_parser.parse(user_input)
         if self.client is not None and not task.needs_clarification:
             try:
-                response = self.client.generate(
+                response = generate_json(
+                    self.client,
                     user_input,
                     system_prompt=(
                         "Extract the coding task as a JSON object with mode (greenfield, feature, "
@@ -36,6 +37,7 @@ class ParserNode:
                         "and clarification_question (null unless meaningful work requires one answer). "
                         "Preserve explicit constraints. Return only JSON."
                     ),
+                    schema=ParsedIntent.model_json_schema(),
                 )
                 content = response.content.strip().removeprefix("```json").removesuffix("```").strip()
                 intent = ParsedIntent.model_validate_json(content)

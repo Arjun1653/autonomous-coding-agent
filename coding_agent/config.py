@@ -31,7 +31,8 @@ GenerationRoute = Literal["auto", "ollama", "claude"]
 
 class AgentConfig(BaseModel):
     max_iterations: int = Field(default=10, ge=1)
-    generation_route: GenerationRoute = "auto"
+    # Retained for existing config files and API clients. Workflow routing is fixed.
+    generation_route: GenerationRoute = "ollama"
     repeated_fix_escalation_count: int = 3
     audit_clean_passes_required: int = Field(default=2, ge=1)
     skip_performance_review: bool = False

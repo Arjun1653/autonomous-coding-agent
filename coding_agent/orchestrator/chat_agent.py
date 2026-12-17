@@ -89,7 +89,7 @@ class ChatAgent:
             "- When asked to explore, understand, explain, review, or find anything in the project, immediately call "
             "`list_files`, `read_file`, `search_files`, `search_memory`, or `git_status` to inspect the actual contents before answering.\n"
             "- Base all statements about files, symbols, and behavior strictly on what you observed in the workspace or tool outputs.\n"
-            "- If the user wants automated multi-step code editing, test runs, and verification, you can also remind them they can run `loop <task>`.\n\n"
+            "- The editing workflow proposes a scope and plan for approval. Users can start a proposal with `loop <task>`.\n\n"
             "Workspace overview:\n"
             f"{repo_map}"
             f"{memory_section}"

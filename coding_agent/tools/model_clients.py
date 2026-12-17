@@ -256,10 +256,12 @@ class ClaudeClient:
             )
         return payload
 
-    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
+    def generate(
+        self, prompt: str, system_prompt: str | None = None, *, max_tokens: int | None = None,
+    ) -> ModelResponse:
         body: dict[str, Any] = {
             "model": self.config.claude_model,
-            "max_tokens": self.config.claude_max_tokens,
+            "max_tokens": min(self.config.claude_max_tokens, max_tokens) if max_tokens is not None else self.config.claude_max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
         if system_prompt:

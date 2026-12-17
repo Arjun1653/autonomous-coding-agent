@@ -38,6 +38,29 @@ class ExecutionPlan(BaseModel):
     generation_provider: str | None = None
 
 
+def describe_proposal(task: TaskSpec, plan: ExecutionPlan) -> str:
+    lines = ["Proposed scope", task.summary]
+    lines.extend(f"- {item}" for item in plan.requirements)
+    if plan.constraints:
+        lines.extend(["", "Constraints", *(f"- {item}" for item in plan.constraints)])
+    if task.target_paths:
+        lines.extend(["", "Named paths", *(f"- {path.as_posix()}" for path in task.target_paths)])
+    lines.extend(["", "Proposed plan"])
+    lines.extend(f"{index}. {step.description}" for index, step in enumerate(plan.steps, 1))
+    if plan.design:
+        lines.extend(["", plan.design])
+    lines.extend(["", "Reply approve to start, or describe any changes to the scope or plan."])
+    return "\n".join(lines)
+
+
+def revise_proposal(task: TaskSpec, plan: ExecutionPlan, revision: str) -> str:
+    previous_plan = "\n".join(f"{index}. {step.description}" for index, step in enumerate(plan.steps, 1))
+    return (
+        f"Original task:\n{task.raw_input}\n\nPreviously proposed plan:\n{previous_plan}\n{plan.design}\n\n"
+        f"User revision (takes precedence over the previous proposal):\n{revision}"
+    )
+
+
 class PlannerNode:
     def __init__(self, design_client: ModelClient | None = None, router: ModelRouter | None = None) -> None:
         self.design_client = design_client
@@ -107,9 +130,9 @@ class PlannerNode:
                 PlanStep(action=PlanAction.RUN_TESTS, description="Run the detected test suite."),
                 PlanStep(
                     action=PlanAction.RUN_STATIC_ANALYSIS,
-                    description="Run available static analysis and security checks.",
+                    description="Run local verification and reviews. Fix failures with Ollama and repeat within the iteration limit.",
                 ),
-                PlanStep(action=PlanAction.DELIVER, description="Summarize changes and results."),
+                PlanStep(action=PlanAction.DELIVER, description="After local verification passes, request one final Claude review and package accepted work."),
             ]
         )
 

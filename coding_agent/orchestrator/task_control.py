@@ -45,6 +45,8 @@ class TaskControl:
 def task_instruction(text: str) -> tuple[str, str]:
     clean = text.strip()
     lower = clean.lower().rstrip("?.!")
+    if clean.lower().rstrip(".!") in {"approve", "approve plan", "approve the plan", "approved", "go ahead"}:
+        return "approve", ""
     if lower in {"status", "progress", "how's it going", "how is it going", "what are you doing", "what did you change"}:
         return "status", ""
     if lower == "stop" or lower.startswith(("stop and ", "pause and ")) or lower in {"pause", "cancel"}:

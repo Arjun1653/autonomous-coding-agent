@@ -43,6 +43,11 @@ class PreferenceMemory:
     def extract_and_store(self, task_summary: str, generation: str, delivery_status: str) -> list[Preference]:
         if delivery_status != "passed":
             return []
+        preferences = self.extract(task_summary, generation)
+        self.store_preferences(preferences)
+        return preferences
+
+    def extract(self, task_summary: str, generation: str) -> list[Preference]:
         prompt = (
             "Extract explicit coding preferences from this completed task.\n"
             "Look for: language choices, library preferences, naming conventions, "
@@ -58,9 +63,7 @@ class PreferenceMemory:
                 prompt,
                 system_prompt="You are a preference extractor. Return strict JSON only.",
             )
-            preferences = self._parse_preferences(response.content)
-            self._store_preferences(preferences)
-            return preferences
+            return self._parse_preferences(response.content)
         except Exception:
             _log.debug("Preference extraction failed", exc_info=True)
             return []
@@ -93,7 +96,7 @@ class PreferenceMemory:
             lines.append(f"[{record_type}] {record.text}")
         return "\n".join(lines)
 
-    def _store_preferences(self, preferences: list[Preference]) -> None:
+    def store_preferences(self, preferences: list[Preference]) -> None:
         records = [
             MemoryRecord(
                 id=f"pref:{self.project}:{pref.key}",

@@ -19,45 +19,34 @@ class FakeClient:
         return HealthCheck(self.provider, True, "ok")
 
 
-def test_reviewer_runs_four_passes_with_expected_model_routing():
+def test_reviewer_runs_four_local_passes():
     local = FakeClient(
         "ollama",
         "qwen-test",
         '{"passed": true, "summary": "local clean", "findings": []}',
     )
-    claude = FakeClient(
-        "claude",
-        "claude-test",
-        '{"passed": true, "summary": "claude clean", "findings": []}',
-    )
     task = IntentParser().parse("add pagination to users.py")
 
-    report = ReviewerNode(AppSettings(), local_client=local, claude_client=claude).run(
+    report = ReviewerNode(AppSettings(), local_client=local).run(
         task,
         changed_files={"users.py": "def list_users():\n    return []\n"},
     )
 
     assert report.passed is True
     assert len(report.results) == 4
-    assert len(local.calls) == 2
-    assert len(claude.calls) == 2
+    assert len(local.calls) == 4
     providers_by_pass = {result.review_pass: result.model_provider for result in report.results}
     assert providers_by_pass[ReviewPass.REQUIREMENTS] == "ollama"
     assert providers_by_pass[ReviewPass.LOGIC] == "ollama"
-    assert providers_by_pass[ReviewPass.SECURITY] == "claude"
-    assert providers_by_pass[ReviewPass.PERFORMANCE] == "claude"
+    assert providers_by_pass[ReviewPass.SECURITY] == "ollama"
+    assert providers_by_pass[ReviewPass.PERFORMANCE] == "ollama"
 
 
 def test_reviewer_turns_invalid_json_into_failed_pass():
     bad = FakeClient("ollama", "qwen-test", "not json")
-    good = FakeClient(
-        "claude",
-        "claude-test",
-        '{"passed": true, "summary": "clean", "findings": []}',
-    )
     task = IntentParser().parse("build a calculator")
 
-    report = ReviewerNode(AppSettings(), local_client=bad, claude_client=good).run(
+    report = ReviewerNode(AppSettings(), local_client=bad).run(
         task,
         changed_files={"calculator.py": "def add(a, b): return a + b\n"},
     )

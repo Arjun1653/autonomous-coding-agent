@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from pydantic import BaseModel, Field
 
+from coding_agent.nodes.final_reviewer import FinalReview
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import VerificationSummary
 from coding_agent.orchestrator.state import TaskSpec
@@ -21,6 +22,7 @@ class DeliverySummary(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     bundle_path: Path | None = None
+    final_review: FinalReview | None = None
 
 
 class DelivererNode:
@@ -85,6 +87,8 @@ class DelivererNode:
                     bundle.write(path, f"project/{relative.as_posix()}")
                 bundle.writestr("delivery.json", delivery.model_dump_json(indent=2))
                 bundle.writestr("verification.json", verification.model_dump_json(indent=2))
+                if delivery.final_review:
+                    bundle.writestr("final-review.json", delivery.final_review.model_dump_json(indent=2))
                 bundle.writestr("changes.diff", "\n".join(diffs))
                 if not any(name.casefold().startswith("project/readme") for name in bundle.namelist()):
                     changed = "\n".join(f"- `{path}`" for path in delivery.changed_files) or "No code changes."

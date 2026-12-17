@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import ast
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from difflib import unified_diff
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
@@ -12,14 +15,15 @@ from pydantic import BaseModel, Field
 from coding_agent.config import AppSettings
 from coding_agent.memory.chroma_store import ChromaStore
 from coding_agent.memory.context_injector import ContextInjector
-from coding_agent.memory.preferences import PreferenceMemory
+from coding_agent.memory.preferences import Preference, PreferenceMemory
 from coding_agent.memory.project_index import ProjectIndex, ProjectIndexer
 from coding_agent.nodes.auditor import AuditHistory, AuditReport, AuditorNode, FileAuditResult
 from coding_agent.nodes.deliverer import DelivererNode, DeliverySummary
+from coding_agent.nodes.final_reviewer import FinalReview, FinalReviewer
 from coding_agent.nodes.fixer import FixerNode, FixResult
 from coding_agent.nodes.generator import GeneratorNode
 from coding_agent.nodes.parser import ParserNode
-from coding_agent.nodes.planner import ExecutionPlan, PlanAction, PlannerNode
+from coding_agent.nodes.planner import ExecutionPlan, PlanAction, PlannerNode, describe_proposal
 from coding_agent.nodes.reviewer import ReviewReport, ReviewerNode, ReviewSeverity
 from coding_agent.nodes.tester import CheckSummary, TesterNode, VerificationSummary
 from coding_agent.orchestrator.iteration_logger import IterationLogger
@@ -32,7 +36,7 @@ from coding_agent.tools.docker_runner import DockerCommandRunner, DockerSandbox
 from coding_agent.tools.git_manager import GitManager
 from coding_agent.tools.dep_auditor import DependencyAuditError
 from coding_agent.tools.structured_patch import StructuredPatchApplier, StructuredPatchError
-from coding_agent.tools.model_clients import ClaudeClient, ModelResponse
+from coding_agent.tools.model_clients import ModelResponse, OllamaClient
 from coding_agent.tools.test_runner import TestRunner, is_test_path
 
 
@@ -78,6 +82,7 @@ class AgentLoop:
     generator: GeneratorNode | None = None
     tester: TesterNode | None = None
     reviewer: ReviewerNode | None = None
+    final_reviewer: FinalReviewer | None = None
     fixer: FixerNode | None = None
     deliverer: DelivererNode | None = None
     logger: IterationLogger | None = None
@@ -91,19 +96,18 @@ class AgentLoop:
     session_context: SessionContext | None = None
     control: TaskControl | None = None
     _failure_counts: dict[str, int] = field(default_factory=dict)
+    _pending: AgentLoopResult | None = field(default=None, init=False, repr=False)
+    _run_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.project_root = Path(self.project_root).resolve()
         self.router = self.router or ModelRouter(self.config)
-        claude = self.router.claude_client
-        self._default_parser = self.parser is None
-        self._default_planner = self.planner is None
-        self._default_fixer = self.fixer is None
-        self._default_auditor = self.auditor is None
+        local = self.router.local_client
         self._default_tester = self.tester is None
-        self.parser = self.parser or ParserNode(self.project_root)
+        planning_client = local if isinstance(local, OllamaClient) else None
+        self.parser = self.parser or ParserNode(self.project_root, planning_client)
         self.indexer = self.indexer or ProjectIndexer(self.config.project_index)
-        self.planner = self.planner or PlannerNode(router=self.router if isinstance(self.router, ModelRouter) else None)
+        self.planner = self.planner or PlannerNode(planning_client, self.router if isinstance(self.router, ModelRouter) else None)
         self.generator = self.generator or GeneratorNode(self.router)
         sandbox = DockerCommandRunner(DockerSandbox(self.project_root)) if self.config.tools.use_docker_sandbox else None
         self._sandbox_runner = sandbox
@@ -114,18 +118,14 @@ class AgentLoop:
             run_coverage=self.config.tools.mutation_testing,
             runner=sandbox,
         )
-        secondary_client = (
-            self.router.local_client
-            if self.config.agent.generation_route == "ollama"
-            else self.router.claude_client
-        )
-        self.reviewer = self.reviewer or ReviewerNode(self.config, self.router.local_client, claude)
-        self.fixer = self.fixer or FixerNode(self.router.local_client, secondary_client)
+        self.reviewer = self.reviewer or ReviewerNode(self.config, local)
+        self.final_reviewer = self.final_reviewer or FinalReviewer(self.router.claude_client)
+        self.fixer = self.fixer or FixerNode(local, local)
         self.deliverer = self.deliverer or DelivererNode()
         self.logger = self.logger or IterationLogger(self.config.app.logs_dir)
         self.patch_applier = self.patch_applier or StructuredPatchApplier(self.project_root)
         self.git_manager = self.git_manager or GitManager(self.project_root)
-        self.auditor = self.auditor or AuditorNode(self.router.local_client, secondary_client)
+        self.auditor = self.auditor or AuditorNode(local, local)
         if self.memory_store is None:
             self.memory_store = ChromaStore(self.config.memory, self.project_root)
         elif self.memory_store.project_root not in (None, self.project_root):
@@ -139,22 +139,35 @@ class AgentLoop:
                 project=self.memory_store.project,
             )
 
-    def run(self, user_input: str, changed_files: dict[str, str] | None = None) -> AgentLoopResult:
-        local_only = self.config.agent.generation_route == "ollama"
-        claude = self.router.claude_client
-        planning_client = claude if not local_only and isinstance(claude, ClaudeClient) and claude.api_key else None
-        if self._default_parser:
-            self.parser.client = planning_client
-        if self._default_planner:
-            self.planner.design_client = planning_client
-        if self._default_fixer:
-            self.fixer.escalation_client = self.router.local_client if local_only else claude
-        if self._default_auditor:
-            self.auditor.cross_file_client = self.router.local_client if local_only else claude
+    def run(self, user_input: str) -> AgentLoopResult:
+        """Prepare a proposal. Execution starts only when its ID is approved."""
+        with self._run_lock:
+            self._pending = None
+            session_id = uuid4().hex[:12]
+            result = self._run_session(session_id, user_input, lambda: self._prepare(session_id, user_input))
+            if result.status == "awaiting_approval":
+                self._pending = result.model_copy(deep=True)
+            return result
+
+    def approve(self, proposal_id: str, changed_files: dict[str, str] | None = None) -> AgentLoopResult:
+        with self._run_lock:
+            proposal = self._pending
+            if proposal is None or proposal.session_id != proposal_id:
+                raise ValueError("This plan is no longer awaiting approval.")
+            self._pending = None
+            return self._run_session(
+                proposal_id, proposal.task.raw_input,
+                lambda: self._execute(proposal_id, proposal.task, proposal.plan, changed_files),
+            )
+
+    def _run_session(
+        self, session_id: str, user_input: str, action: Callable[[], AgentLoopResult],
+    ) -> AgentLoopResult:
         self._failure_counts.clear()
-        session_id = uuid4().hex[:12]
         self._patch_diffs: list[str] = []
         self._applied_files: set[str] = set()
+        self._original_files: dict[str, str | None] = {}
+        self._extracted_preferences: list[Preference] = []
         self._checkpoints = 0
         self._active_task: TaskSpec | None = None
         self._active_plan: ExecutionPlan | None = None
@@ -164,12 +177,11 @@ class AgentLoop:
         self._reproduction_note = ""
         self._last_verification = VerificationSummary()
         self._last_review = ReviewReport(passed=False, results=[])
+        self._last_final_review: FinalReview | None = None
         self.logger.observer = self.control.record if self.control else None
-        initial_status = self.git_manager.status_short() if self.config.tools.git_auto_commit else None
-        self._can_commit = bool(initial_status and initial_status.passed and not initial_status.stdout.strip())
         try:
             self._checkpoint()
-            return self._run(session_id, user_input, changed_files)
+            return action()
         except TaskInterrupted as exc:
             task = self._active_task or IntentParser().parse(user_input)
             return self._partial_result(session_id, task, "stopped", str(exc))
@@ -184,7 +196,7 @@ class AgentLoop:
         plan = self._active_plan or PlannerNode().run(task)
         delivery = DeliverySummary(
             task=task.raw_input, mode=task.mode.value, status=status, iterations=self._iteration,
-            notes=[detail], changed_files=sorted(self._applied_files),
+            notes=[detail], changed_files=sorted(self._applied_files), final_review=self._last_final_review,
         )
         report = self._active_audit
         report_path = None
@@ -203,7 +215,12 @@ class AgentLoop:
             log_path=self.config.app.logs_dir / f"session-{session_id}.jsonl",
         )
 
-    def _run(self, session_id: str, user_input: str, changed_files: dict[str, str] | None) -> AgentLoopResult:
+    def _index_for(self, task: TaskSpec) -> ProjectIndex | None:
+        if task.mode == OperatingMode.GREENFIELD:
+            return None
+        return self.indexer.build(self.project_root)
+
+    def _prepare(self, session_id: str, user_input: str) -> AgentLoopResult:
         task = self.parser.run(user_input).task
         self._active_task = task
         self.logger.write_event(session_id, "task_parsed", task.model_dump(mode="json"))
@@ -211,24 +228,30 @@ class AgentLoop:
         if task.needs_clarification:
             return self._partial_result(session_id, task, "clarification", task.clarification_question or "Please clarify the task.")
 
-        project_index = None
-        if task.mode in {OperatingMode.FEATURE, OperatingMode.TARGETED_DEBUG, OperatingMode.FULL_AUDIT}:
-            project_index = self.indexer.build(self.project_root)
-            self.logger.write_event(
-                session_id,
-                "project_indexed",
-                {"files": len(project_index.files), "languages": project_index.languages},
-            )
-
-        plan = self.planner.run(task, project_index=project_index)
+        plan = self.planner.run(task, project_index=self._index_for(task))
         self._active_plan = plan
         self.logger.write_event(session_id, "plan_created", plan.model_dump(mode="json"))
         self._checkpoint()
+        return self._partial_result(session_id, task, "awaiting_approval", describe_proposal(task, plan))
+
+    def _execute(
+        self, session_id: str, task: TaskSpec, plan: ExecutionPlan, changed_files: dict[str, str] | None,
+    ) -> AgentLoopResult:
+        self._active_task = task
+        self._active_plan = plan
+        self.logger.write_event(session_id, "plan_approved", {"summary": plan.summary})
         if self._verify_in_sandbox and not self._verify_in_sandbox.ensure_ready():
             return self._partial_result(
                 session_id, task, "failed", "Docker sandbox image is unavailable. Verification could not start.",
             )
 
+        initial_status = self.git_manager.status_short() if self.config.tools.git_auto_commit else None
+        self._can_commit = bool(initial_status and initial_status.passed and not initial_status.stdout.strip())
+        project_index = self._index_for(task)
+        if project_index is not None:
+            self.logger.write_event(session_id, "project_indexed", {
+                "files": len(project_index.files), "languages": project_index.languages,
+            })
         if task.mode == OperatingMode.FULL_AUDIT:
             return self._run_audit(session_id, task, plan, project_index, dict(changed_files or {}))
 
@@ -248,7 +271,7 @@ class AgentLoop:
         self.logger.write_event(session_id, "generation_started", {})
         generation = self.generator.run(
             plan,
-            user_input=user_input,
+            user_input=task.raw_input,
             project_root=self.project_root,
             project_index=project_index,
             memory_context=memory_context,
@@ -327,7 +350,12 @@ class AgentLoop:
         )
         if self._reproduction_note:
             delivery.notes.append(self._reproduction_note)
-        git_events = self._finish_delivery(session_id, task, delivery, generation.response.content, verification)
+        if delivery.status == "passed":
+            unresolved_report = self._final_review(
+                session_id, task, plan, delivery, verification, review_report, effective_changed_files,
+                memory_context=generation.response.content,
+            )
+        git_events = self._finish_delivery(session_id, task, delivery, verification)
         if delivery.status == "failed" and unresolved_report is None:
             unresolved_report = delivery.notes[-1]
         if self.session_context is not None:
@@ -516,6 +544,12 @@ class AgentLoop:
                 details.append("No project files were scanned.")
             unresolved = " ".join([self._unresolved_report(iteration, verification, review), *details])
             self.logger.write_event(session_id, "unresolved", {"report": unresolved})
+        else:
+            audit_status = f"{report.files_scanned} files scanned. {progress} {report.issues_remaining} remaining findings."
+            unresolved = self._final_review(
+                session_id, task, plan, delivery, verification, review, changed_files,
+                memory_context=audit_status, audit_status=audit_status,
+            )
         report.delivery_status = delivery.status
         report.stop_reason = unresolved
         self._update_audit_stats(report)
@@ -526,7 +560,7 @@ class AgentLoop:
             "report_path": str(path),
         })
         summary = self.auditor.to_markdown(report)
-        git_events = self._finish_delivery(session_id, task, delivery, summary, verification, path)
+        git_events = self._finish_delivery(session_id, task, delivery, verification, path)
         if delivery.status == "failed" and unresolved is None:
             unresolved = delivery.notes[-1]
             report.delivery_status = delivery.status
@@ -624,6 +658,8 @@ class AgentLoop:
             dependencies.patch_error = "The patch did not change any workspace files."
             return None
         self._applied_files.update(files)
+        for path in files:
+            self._original_files.setdefault(path, patch.original_contents.get(path))
         if self._can_commit:
             checkpoint = self.git_manager.checkpoint(session_id, sorted(self._applied_files), iteration)
             self._checkpoints += int(checkpoint.passed)
@@ -632,8 +668,42 @@ class AgentLoop:
             })
         return files
 
+    def _final_review(
+        self, session_id: str, task: TaskSpec, plan: ExecutionPlan, delivery: DeliverySummary,
+        verification: VerificationSummary, local_review: ReviewReport, changed_files: dict[str, str],
+        *, memory_context: str, audit_status: str = "",
+    ) -> str | None:
+        self._checkpoint()
+        if self.config.memory.enabled and self.preference_memory:
+            self._extracted_preferences = self.preference_memory.extract(task.summary, memory_context)
+        self._checkpoint()
+        final_diff = "\n".join(
+            line for path, content in changed_files.items()
+            for line in unified_diff(
+                (self._original_files.get(path) or "").splitlines(), content.splitlines(),
+                fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="",
+            )
+        )
+        self.logger.write_event(session_id, "final_review_started", {})
+        result = self.final_reviewer.run(task, plan.design, final_diff, verification, local_review, audit_status)
+        self._last_final_review = result
+        delivery.final_review = result
+        self.logger.write_event(session_id, "final_review_completed", result.model_dump(mode="json"))
+        self._checkpoint()
+        if result.status == "passed":
+            delivery.notes.append(f"Claude final review passed. {result.summary}")
+            return None
+        delivery.status = "failed"
+        details = "\n".join(f"- {item.location} — {item.issue} {item.recommendation}" for item in result.findings)
+        message = f"Claude final review {result.status}. {result.summary}"
+        if details:
+            message += f"\n{details}"
+        delivery.notes.append(message)
+        self.logger.write_event(session_id, "unresolved", {"report": message})
+        return message
+
     def _finish_delivery(
-        self, session_id: str, task: TaskSpec, delivery: DeliverySummary, generation: str,
+        self, session_id: str, task: TaskSpec, delivery: DeliverySummary,
         verification: VerificationSummary, audit_report: Path | None = None,
     ) -> list[str]:
         git_events: list[str] = []
@@ -646,18 +716,11 @@ class AgentLoop:
             except OSError as exc:
                 delivery.status = "failed"
                 delivery.notes.append(f"Could not package delivery: {exc}")
-        if delivery.status == "passed" and self.config.memory.enabled and self.preference_memory:
-            extracted = self.preference_memory.extract_and_store(
-                task_summary=task.summary,
-                generation=generation,
-                delivery_status=delivery.status,
-            )
-            if extracted:
-                self.logger.write_event(
-                    session_id,
-                    "preferences_extracted",
-                    {"count": len(extracted), "keys": [p.key for p in extracted]},
-                )
+        if delivery.status == "passed" and self._extracted_preferences and self.preference_memory:
+            self.preference_memory.store_preferences(self._extracted_preferences)
+            self.logger.write_event(session_id, "preferences_extracted", {
+                "count": len(self._extracted_preferences), "keys": [p.key for p in self._extracted_preferences],
+            })
 
         if delivery.status == "passed" and self._can_commit and self._applied_files:
             commit_results = self.git_manager.commit_files(f"Agent iteration: {task.summary[:60]}", sorted(self._applied_files))

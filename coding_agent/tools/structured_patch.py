@@ -60,6 +60,7 @@ class StructuredPatchResult(BaseModel):
     changes: list[str]
     dependency_notes: list[str] = Field(default_factory=list)
     changed_paths: list[str] = Field(default_factory=list)
+    original_contents: dict[str, str | None] = Field(default_factory=dict, exclude=True)
 
 
 class StructuredPatchApplier:
@@ -190,6 +191,7 @@ class StructuredPatchApplier:
             changed_paths=list(dict.fromkeys(
                 path.as_posix() for path, (before, after) in files.items() if before != after
             )),
+            original_contents={path.as_posix(): before for path, (before, after) in files.items() if before != after},
         )
 
     def parse_preview_apply(self, model_output: str) -> StructuredPatchResult:
