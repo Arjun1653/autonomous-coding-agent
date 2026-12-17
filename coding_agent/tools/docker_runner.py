@@ -1,10 +1,34 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
+
+from coding_agent.tools.command_runner import CommandResult, CommandRunner, copy_project_snapshot
+
+
+_RUN_SNAPSHOT = """\
+set -eu
+cp -R /snapshot/. /tmp/project
+cd /tmp/project
+if [ "$1" = windows ]; then
+    find . -type f -name '*.py' -exec sh -c '
+        for file do
+            case "$(head -c 2 "$file")" in
+                "#!") ;;
+                *) chmod a-x -- "$file" ;;
+            esac
+        done
+    ' sh {} +
+fi
+shift
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+exec "$@"
+"""
 
 
 @dataclass(frozen=True)
@@ -31,7 +55,7 @@ class DockerSandbox:
     Falls back to a subprocess warning when Docker is unavailable.
     """
 
-    IMAGE = "autonomous-coding-agent-sandbox"
+    IMAGE = "autonomous-coding-agent-sandbox:v2"
     DOCKERFILE = Path(__file__).parent.parent.parent / "sandbox" / "Dockerfile"
 
     def __init__(self, project_root: str | Path, timeout: int = 60) -> None:
@@ -123,12 +147,17 @@ class DockerSandbox:
         workdir: str = "/sandbox",
         extra_mounts: list[str] | None = None,
         project_mount: bool = False,
+        timeout_seconds: int | None = None,
     ) -> SandboxResult:
+        name = f"coding-agent-{uuid4().hex}"
+        timeout = timeout_seconds or self.timeout
         cmd = [
             "docker", "run", "--rm",
+            "--name", name,
             "--network=none",
             "--memory=512m",
             "--cpus=1",
+            "--pids-limit=128", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             f"--workdir={workdir}",
         ]
         if project_mount:
@@ -141,8 +170,9 @@ class DockerSandbox:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
-                text=True,
-                timeout=self.timeout,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
             )
             return SandboxResult(
                 command=command,
@@ -152,10 +182,14 @@ class DockerSandbox:
                 sandboxed=True,
             )
         except subprocess.TimeoutExpired:
+            try:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             return SandboxResult(
                 command=command,
                 stdout="",
-                stderr=f"Sandbox timeout after {self.timeout}s",
+                stderr=f"Sandbox timeout after {timeout}s",
                 exit_code=1,
                 sandboxed=True,
             )
@@ -170,3 +204,54 @@ class DockerSandbox:
             return result.returncode == 0
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             return False
+
+
+class DockerCommandRunner(CommandRunner):
+    """Run verification against a disposable copy with no host-write access."""
+
+    TOOLS = {"python", "pytest", "ruff", "mypy", "bandit", "mutmut", "npm", "eslint", "tsc"}
+    isolated = True
+
+    def __init__(self, sandbox: DockerSandbox) -> None:
+        self.sandbox = sandbox
+        self._ready: bool | None = None
+
+    def executable(self, tool: str) -> str | None:
+        return tool if tool in self.TOOLS else None
+
+    def ensure_ready(self) -> bool:
+        if not self._ready:
+            try:
+                self._ready = self.sandbox.ensure_image()
+            except (OSError, subprocess.TimeoutExpired):
+                self._ready = False
+        return self._ready
+
+    def run(self, command: list[str], cwd: str | Path, timeout_seconds: int = 120) -> CommandResult:
+        return self.run_with_files(command, cwd, {}, timeout_seconds)
+
+    def run_with_files(
+        self, command: list[str], cwd: str | Path, files: dict[str, str], timeout_seconds: int = 120,
+    ) -> CommandResult:
+        root = Path(cwd).resolve()
+        if not self.ensure_ready():
+            return CommandResult(command, root, 127, "", "", True, "Docker sandbox image is unavailable")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="coding-agent-") as temporary:
+                snapshot = Path(temporary) / "workspace"
+                copy_project_snapshot(root, snapshot)
+                for relative, content in files.items():
+                    target = (snapshot / relative).resolve()
+                    if not target.is_relative_to(snapshot.resolve()):
+                        raise ValueError(f"Overlay path is outside the workspace: {relative}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                result = self.sandbox._run_in_container(
+                    ["sh", "-c", _RUN_SNAPSHOT, "sh", "windows" if os.name == "nt" else "posix", *command],
+                    extra_mounts=[f"{snapshot}:/snapshot:ro"],
+                    timeout_seconds=timeout_seconds,
+                )
+        except OSError as exc:
+            return CommandResult(command, root, 1, "", f"Sandbox preparation failed: {exc}")
+        return CommandResult(command, root, result.exit_code, result.stdout, result.stderr)

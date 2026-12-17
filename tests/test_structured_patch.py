@@ -44,3 +44,27 @@ def test_structured_patch_rejects_empty_operations(tmp_path):
     with pytest.raises(StructuredPatchError):
         applier.parse('{"summary": "empty", "operations": []}')
 
+
+def test_patch_restores_first_file_if_second_write_fails(tmp_path, monkeypatch):
+    import json
+
+    applier = StructuredPatchApplier(tmp_path)
+    first = tmp_path / "first.py"
+    first.write_bytes(b"original\r\n")
+    original_apply = applier.editor.apply_operation
+
+    def fail_second(operation):
+        if operation.path.name == "second.py":
+            raise OSError("simulated write failure")
+        return original_apply(operation)
+
+    monkeypatch.setattr(applier.editor, "apply_operation", fail_second)
+    patch = {"operations": [
+        {"operation": "replace", "path": "first.py", "content": "changed"},
+        {"operation": "create", "path": "second.py", "content": "new file"},
+    ]}
+    with pytest.raises(OSError, match="simulated write failure"):
+        applier.parse_preview_apply(json.dumps(patch))
+
+    assert first.read_bytes() == b"original\r\n"
+    assert not (tmp_path / "second.py").exists()

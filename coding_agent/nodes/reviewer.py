@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from coding_agent.config import AppSettings
 from coding_agent.orchestrator.state import TaskSpec
-from coding_agent.tools.model_clients import ClaudeClient, ModelClient, ModelResponse, OllamaClient
+from coding_agent.tools.model_clients import ClaudeClient, ModelClient, ModelResponse, OllamaClient, generate_json
 
 
 class ReviewPass(StrEnum):
@@ -46,6 +46,7 @@ class ReviewPassResult(BaseModel):
 class ReviewReport(BaseModel):
     passed: bool
     results: list[ReviewPassResult]
+    skipped: list[ReviewPass] = Field(default_factory=list)
 
     @property
     def blocking_findings(self) -> list[ReviewFinding]:
@@ -77,6 +78,7 @@ class ReviewerNode:
         test_output: str = "",
         static_analysis_output: str = "",
     ) -> ReviewReport:
+        skipped = [ReviewPass.PERFORMANCE] if self.config.agent.skip_performance_review else []
         results = [
             self._run_pass(
                 review_pass,
@@ -86,8 +88,9 @@ class ReviewerNode:
                 static_analysis_output=static_analysis_output,
             )
             for review_pass in ReviewPass
+            if review_pass not in skipped
         ]
-        return ReviewReport(passed=all(result.passed for result in results), results=results)
+        return ReviewReport(passed=all(result.passed for result in results), results=results, skipped=skipped)
 
     def _run_pass(
         self,
@@ -105,7 +108,13 @@ class ReviewerNode:
             test_output=test_output,
             static_analysis_output=static_analysis_output,
         )
-        response = client.generate(prompt, system_prompt=self._system_prompt(review_pass))
+        try:
+            response = generate_json(client, prompt, self._system_prompt(review_pass), _ModelReviewPayload.model_json_schema())
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ReviewPassResult(
+                review_pass=review_pass, passed=False, model_provider=client.provider, model_name="",
+                summary=f"Review provider failed: {str(exc)[:300]}",
+            )
         return self._parse_response(review_pass, response)
 
     def _client_for_pass(self, review_pass: ReviewPass) -> ModelClient:
@@ -120,7 +129,9 @@ class ReviewerNode:
     def _system_prompt(self, review_pass: ReviewPass) -> str:
         return (
             "You are an independent code reviewer inside a local autonomous coding agent. "
-            f"Run only the {review_pass.value} pass. Return strict JSON only."
+            f"Run only the {review_pass.value} pass. Return strict JSON only. "
+            "The original request may describe a bug in the pre-change code. Evaluate the current files "
+            "below against the requested outcome and cite evidence from those files or the check results."
         )
 
     def _build_prompt(
@@ -146,7 +157,7 @@ class ReviewerNode:
             "Checklist:\n"
             + "\n".join(f"- {item}" for item in checklist)
             + "\n\n"
-            f"Changed files:\n{file_blocks or '[no changed file content provided]'}\n\n"
+            f"Current versions of changed files:\n{file_blocks or '[no changed file content provided]'}\n\n"
             f"Test output:\n{test_output or '[no test output provided]'}\n\n"
             f"Static analysis output:\n{static_analysis_output or '[no static analysis output provided]'}\n\n"
             "Return JSON in this exact shape:\n"

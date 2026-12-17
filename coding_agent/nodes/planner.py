@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field
 
 from coding_agent.memory.project_index import ProjectIndex
 from coding_agent.orchestrator.state import OperatingMode, TaskSpec
+from coding_agent.tools.model_clients import ModelClient
+from coding_agent.orchestrator.router import ModelRouter
 
 
 class PlanAction(StrEnum):
@@ -30,9 +32,17 @@ class ExecutionPlan(BaseModel):
     mode: OperatingMode
     summary: str
     steps: list[PlanStep]
+    requirements: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    design: str = ""
+    generation_provider: str | None = None
 
 
 class PlannerNode:
+    def __init__(self, design_client: ModelClient | None = None, router: ModelRouter | None = None) -> None:
+        self.design_client = design_client
+        self.router = router
+
     def run(self, task: TaskSpec, project_index: ProjectIndex | None = None) -> ExecutionPlan:
         steps: list[PlanStep] = []
 
@@ -107,5 +117,21 @@ class PlannerNode:
         summary = f"{task.mode.value}: {task.summary}"
         if file_count:
             summary = f"{summary} ({file_count} indexed files)"
-        return ExecutionPlan(mode=task.mode, summary=summary, steps=steps)
+        design = ""
+        if self.design_client is not None and not task.needs_clarification and task.mode != OperatingMode.FULL_AUDIT:
+            try:
+                design = self.design_client.generate(
+                    task.model_dump_json(),
+                    system_prompt=(
+                        "Design a concise implementation plan for the structured coding task. "
+                        "Identify important interfaces, constraints, and tests. Provide a plan only."
+                    ),
+                ).content.strip()[:6000]
+            except (OSError, ValueError, RuntimeError):
+                pass
+        return ExecutionPlan(
+            mode=task.mode, summary=summary, steps=steps, requirements=task.requirements,
+            constraints=task.constraints, design=design,
+            generation_provider=self.router.route_for_prompt(task.raw_input).provider if self.router else None,
+        )
 

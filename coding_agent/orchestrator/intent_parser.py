@@ -49,6 +49,24 @@ GREENFIELD_PATTERNS = (
     "scaffold ",
 )
 
+_EDIT_REQUEST = re.compile(
+    r"^(?:(?:please|can you|could you|would you)\s+)*(?:"
+    r"build|create|write|generate|make|scaffold|add|implement|extend|support|include|integrate|change|update|"
+    r"remove|refactor|fix|debug|audit|repair|patch|migrate|replace|find all bugs|check everything)\b",
+    re.IGNORECASE,
+)
+_CONSTRAINT = re.compile(
+    r"\b(?:without|only|must not|do not|don't|keep|preserve|at most|at least|no more than)\b[^.;\n]+",
+    re.IGNORECASE,
+)
+_READ_REQUEST = re.compile(r"^(?:(?:can you|could you|would you|please)\s+)*(?:why|how|what|where|explain|show|describe)\b", re.IGNORECASE)
+_BUG_REPORT = re.compile(r"\b(?:crashes|throws|is failing|is broken|returns [45]\d\d)\b|\btraceback \(most recent call last\)", re.IGNORECASE)
+
+
+def is_task_request(user_input: str) -> bool:
+    text = user_input.strip()
+    return bool(_EDIT_REQUEST.match(text) or (not _READ_REQUEST.match(text) and _BUG_REPORT.search(text)))
+
 
 class IntentParser:
     def parse(self, user_input: str) -> TaskSpec:
@@ -65,13 +83,15 @@ class IntentParser:
             summary=self._summarize(normalized, mode),
             requirements=requirements,
             target_paths=target_paths,
-            constraints=[],
+            constraints=[match.group().strip() for match in _CONSTRAINT.finditer(user_input)],
+            needs_clarification=not normalized,
+            clarification_question=None if normalized else "What would you like the agent to do?",
         )
 
     def _detect_mode(self, lower_input: str) -> OperatingMode:
         if any(pattern in lower_input for pattern in FULL_AUDIT_PATTERNS):
             return OperatingMode.FULL_AUDIT
-        if any(pattern in lower_input for pattern in TARGETED_DEBUG_PATTERNS):
+        if any(pattern in lower_input for pattern in TARGETED_DEBUG_PATTERNS) or re.match(r"^(fix|debug|repair)\b", lower_input):
             return OperatingMode.TARGETED_DEBUG
         if any(pattern in lower_input for pattern in FEATURE_PATTERNS):
             return OperatingMode.FEATURE
@@ -80,7 +100,7 @@ class IntentParser:
         return OperatingMode.FEATURE
 
     def _extract_requirements(self, normalized: str) -> list[str]:
-        parts = re.split(r"\b(?:and|with|plus|also)\b|[,;]", normalized, flags=re.IGNORECASE)
+        parts = re.split(r"(?<=[.!?])\s+(?=[A-Z])", normalized)
         requirements = [part.strip(" .") for part in parts if part.strip(" .")]
         return requirements or [normalized]
 

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import VerificationSummary
 from coding_agent.orchestrator.state import TaskSpec
-from coding_agent.tools.model_clients import ModelClient, ModelResponse
+from coding_agent.tools.model_clients import ModelClient, ModelResponse, generate_json
+from coding_agent.tools.structured_patch import StructuredPatchPayload
 
 
 @dataclass(frozen=True)
@@ -41,12 +42,14 @@ class FixerNode:
             )
         if audit_context:
             prompt = f"{audit_context}\n\n{prompt}"
-        response = client.generate(
+        response = generate_json(
+            client,
             prompt,
             system_prompt=(
                 "You are the targeted fixer node for a local coding agent. "
                 "Return only a targeted structured JSON patch and avoid unrelated rewrites."
             ),
+            schema=StructuredPatchPayload.model_json_schema(),
         )
         return FixResult(response=response, repeated_failure_key=self._failure_key(verification, review_report))
 
@@ -59,14 +62,14 @@ class FixerNode:
     ) -> str:
         failed_checks = [
             f"- {check.name}: {check.detail}"
-            for check in [*verification.tests, *verification.static_analysis]
-            if not check.skipped and not check.passed
+            for check in verification.failures
         ]
         findings = [
             f"- {finding.severity.value} {finding.location}: {finding.issue} "
             f"Recommendation: {finding.recommendation}"
             for finding in review_report.blocking_findings
         ]
+        findings.extend(f"- {result.review_pass.value}: {result.summary}" for result in review_report.results if not result.passed and not result.findings)
         return (
             f"Task: {task.raw_input}\n"
             f"Mode: {task.mode.value}\n"
@@ -86,14 +89,15 @@ class FixerNode:
             "    }\n"
             "  ]\n"
             "}\n"
-            "Use relative paths only. Do not include destructive deletes or moves."
+            "Use relative paths only. Use replace with complete file content when repairing an existing file. "
+            "Keep correct code and tests from the current files. Fix duplicate definitions in place. "
+            "Use the requested post-fix behavior for test assertions. Include a permanent regression test for each fix."
         )
 
     def _failure_key(self, verification: VerificationSummary, review_report: ReviewReport) -> str:
         check_bits = [
-            f"{check.name}:{check.detail[:120]}"
-            for check in [*verification.tests, *verification.static_analysis]
-            if not check.skipped and not check.passed
+            check.name if check.name == "implementation patch" else f"{check.name}:{check.detail[:120]}"
+            for check in verification.failures
         ]
         finding_bits = [
             f"{finding.location}:{finding.issue[:120]}" for finding in review_report.blocking_findings

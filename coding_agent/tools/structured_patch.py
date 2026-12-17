@@ -3,7 +3,7 @@ from __future__ import annotations
 import difflib
 import json
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from threading import Lock
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -33,9 +33,10 @@ class PatchOperationPayload(BaseModel):
     @classmethod
     def path_must_be_relative(cls, value: str) -> str:
         path = Path(value)
-        if path.is_absolute():
+        windows = PureWindowsPath(value)
+        if path.is_absolute() or windows.drive or windows.root:
             raise ValueError("Patch paths must be relative to the project root")
-        if ".." in path.parts:
+        if ".." in path.parts or ".." in windows.parts:
             raise ValueError("Patch paths may not contain parent directory segments")
         if not value.strip():
             raise ValueError("Patch path may not be empty")
@@ -44,14 +45,7 @@ class PatchOperationPayload(BaseModel):
 
 class StructuredPatchPayload(BaseModel):
     summary: str = ""
-    operations: list[PatchOperationPayload] = Field(default_factory=list)
-
-    @field_validator("operations")
-    @classmethod
-    def operations_must_not_be_empty(cls, value: list[PatchOperationPayload]):
-        if not value:
-            raise ValueError("Patch must include at least one operation")
-        return value
+    operations: list[PatchOperationPayload] = Field(min_length=1)
 
 
 class PatchPreview(BaseModel):
@@ -65,6 +59,7 @@ class StructuredPatchResult(BaseModel):
     previews: list[PatchPreview]
     changes: list[str]
     dependency_notes: list[str] = Field(default_factory=list)
+    changed_paths: list[str] = Field(default_factory=list)
 
 
 class StructuredPatchApplier:
@@ -100,12 +95,18 @@ class StructuredPatchApplier:
         previews, _ = self._simulate(patch)
         return previews
 
+    def proposed_files(self, patch: StructuredPatchPayload) -> dict[str, str]:
+        _, files = self._simulate(patch)
+        return {path.as_posix(): after for path, (before, after) in files.items() if before != after}
+
     def _simulate(self, patch: StructuredPatchPayload) -> tuple[list[PatchPreview], dict[Path, tuple[str | None, str]]]:
         previews: list[PatchPreview] = []
         files: dict[Path, tuple[str | None, str]] = {}
         for operation in patch.operations:
             path = self.editor.resolve_path(operation.path)
             relative = path.relative_to(self.editor.project_root)
+            if not relative.parts or any(part.casefold() == ".git" for part in relative.parts):
+                raise StructuredPatchError(f"Patch path cannot modify Git metadata: {operation.path}")
             if relative in files:
                 original, before = files[relative]
                 exists = True
@@ -160,15 +161,35 @@ class StructuredPatchApplier:
             else:
                 file_operations.append(FileOperation(op.operation, path, op.content))
         with _write_lock:
-            for path, (before, _) in manifests.items():
+            for path, (before, _) in files.items():
                 if self._read_existing(path) != before:
-                    raise DependencyAuditError(f"{path} changed during the dependency audit. Retry with the current file.")
-            changes = self.editor.apply_operations(file_operations)
+                    issue = f"{path} changed during patch preparation. Retry with the current file."
+                    if path in manifests:
+                        raise DependencyAuditError(issue)
+                    raise StructuredPatchError(issue)
+            changes = []
+            originals: dict[Path, bytes | None] = {}
+            try:
+                for operation in file_operations:
+                    target = self.editor.resolve_path(operation.path)
+                    if target not in originals:
+                        originals[target] = target.read_bytes() if target.exists() else None
+                    changes.append(self.editor.apply_operation(operation))
+            except (OSError, ValueError):
+                for target, original in reversed(originals.items()):
+                    if original is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.write_bytes(original)
+                raise
         return StructuredPatchResult(
             summary=patch.summary,
             previews=previews,
             changes=[self._change_text(change) for change in changes],
             dependency_notes=notes,
+            changed_paths=list(dict.fromkeys(
+                path.as_posix() for path, (before, after) in files.items() if before != after
+            )),
         )
 
     def parse_preview_apply(self, model_output: str) -> StructuredPatchResult:
@@ -177,9 +198,9 @@ class StructuredPatchApplier:
 
     def collect_changed_files(self, result: StructuredPatchResult) -> dict[str, str]:
         changed: dict[str, str] = {}
-        for preview in result.previews:
+        for path in result.changed_paths:
             try:
-                changed[preview.path] = self.editor.read_text(preview.path)
+                changed[path] = self.editor.read_text(path)
             except OSError:
                 continue
         return changed

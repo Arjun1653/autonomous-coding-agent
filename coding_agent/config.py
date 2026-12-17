@@ -34,6 +34,7 @@ class AgentConfig(BaseModel):
     generation_route: GenerationRoute = "auto"
     repeated_fix_escalation_count: int = 3
     audit_clean_passes_required: int = Field(default=2, ge=1)
+    skip_performance_review: bool = False
 
 
 class MemoryConfig(BaseModel):
@@ -51,7 +52,7 @@ class ProjectIndexConfig(BaseModel):
 class ToolsConfig(BaseModel):
     use_docker_sandbox: bool = True
     git_auto_commit: bool = True
-    mutation_testing: bool = False
+    mutation_testing: bool = True
 
 
 class AppSettings(BaseModel):

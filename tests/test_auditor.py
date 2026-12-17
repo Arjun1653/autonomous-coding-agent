@@ -8,6 +8,7 @@ from coding_agent.nodes.auditor import AuditorNode
 from coding_agent.nodes.reviewer import ReviewSeverity
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
 from coding_agent.orchestrator.graph import AgentLoop
+from coding_agent.orchestrator.task_control import TaskControl
 from coding_agent.tools.model_clients import HealthCheck, ModelResponse
 
 
@@ -163,6 +164,24 @@ def audit_loop(tmp_path, scans, fix, limit):
                      tester=PassingTester(), reviewer=PassingReviewer())
 
 
+def test_stopping_mid_audit_delivers_partial_findings(tmp_path):
+    loop = audit_loop(tmp_path, [BUG], FIX, 3)
+    (tmp_path / "other.py").write_text("pass\n", encoding="utf-8")
+
+    def stop_after_first_file(event, payload):
+        if event == "audit_file_completed":
+            loop.control.request_stop()
+
+    loop.control = TaskControl(stop_after_first_file)
+    result = loop.run("debug this")
+
+    assert result.status == "stopped"
+    assert result.audit_report.files_scanned == 1
+    assert not result.audit_report.complete
+    assert result.audit_report.issues_remaining == 1
+    assert "Addition subtracts." in result.audit_report_path.read_text(encoding="utf-8")
+
+
 def test_audit_fixes_real_file_then_confirms_with_two_full_scans(tmp_path):
     loop = audit_loop(tmp_path, [BUG, CLEAN, CLEAN], FIX, 3)
     result = loop.run("debug this")
@@ -184,12 +203,13 @@ def test_audit_fixes_real_file_then_confirms_with_two_full_scans(tmp_path):
 
 
 @pytest.mark.parametrize("patch", [FIX, "malformed patch"])
-def test_audit_at_cap_returns_open_finding_even_if_verification_passes(tmp_path, patch):
+def test_audit_at_cap_returns_open_finding_and_records_invalid_patch(tmp_path, patch):
     loop = audit_loop(tmp_path, [BUG], patch, 2)
     result = loop.run("debug this")
 
     assert result.status == result.delivery.status == "failed"
-    assert result.verification.passed and result.review_report.passed
+    assert result.verification.passed == (patch == FIX)
+    assert result.review_report.passed
     assert result.iterations == 2 and result.fix_attempts == [patch]
     assert result.git_events == []
     assert result.audit_report.issues_remaining == 1 and result.audit_report.issues_fixed == 0

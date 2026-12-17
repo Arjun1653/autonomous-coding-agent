@@ -6,6 +6,7 @@ from pathlib import Path
 from coding_agent.nodes.planner import ExecutionPlan
 from coding_agent.orchestrator.router import ModelRouter
 from coding_agent.tools.model_clients import ModelResponse
+from coding_agent.tools.structured_patch import StructuredPatchPayload
 
 # Hard caps to keep prompts within model context windows
 _MAX_CONTEXT_BYTES = 80_000
@@ -59,6 +60,8 @@ class GeneratorNode:
                 prompt,
                 system_prompt=system,
                 prompt_hint=user_input or plan.summary,
+                schema=StructuredPatchPayload.model_json_schema(),
+                **({"provider": plan.generation_provider} if plan.generation_provider else {}),
             )
         except TypeError:
             response = self.router.generate(prompt, system_prompt=system)
@@ -145,6 +148,19 @@ class GeneratorNode:
         if memory_context:
             parts.append(memory_context)
         parts.append(f"## Task\n{user_input or plan.summary}")
+        parts.append("## Execution plan\n" + "\n".join(f"- {step.description}" for step in plan.steps))
+        if plan.design:
+            parts.append(f"## Design\n{plan.design}")
+        if plan.requirements:
+            parts.append("## Requirements\n" + "\n".join(f"- {item}" for item in plan.requirements))
+        if plan.constraints:
+            parts.append("## Constraints\n" + "\n".join(f"- {item}" for item in plan.constraints))
+        parts.append(
+            "Include unit, edge-case and malformed-input tests, integration tests when components interact, "
+            "and a permanent regression test for each fix. Include docstrings and create or update the README "
+            "with setup, usage, and test commands where the changes affect them. For a new Python project, put "
+            "pytest tests under tests/. For JavaScript or TypeScript, provide an npm test script and ESLint configuration."
+        )
         if context:
             parts.append(f"## Codebase context\n{context}")
         parts.append(f"## Output format\n{_PATCH_SCHEMA}")

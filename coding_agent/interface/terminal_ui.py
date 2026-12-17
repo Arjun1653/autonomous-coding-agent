@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Thread
 
 from rich.console import Console
 from rich.panel import Panel
@@ -13,9 +14,10 @@ from coding_agent.nodes.reviewer import ReviewerNode
 from coding_agent.nodes.tester import TesterNode
 from coding_agent.orchestrator.chat_agent import ChatAgent
 from coding_agent.orchestrator.graph import AgentLoop
-from coding_agent.orchestrator.intent_parser import IntentParser
+from coding_agent.orchestrator.intent_parser import IntentParser, is_task_request
 from coding_agent.orchestrator.router import ModelRouter
 from coding_agent.orchestrator.session_context import SessionContext
+from coding_agent.orchestrator.task_control import TaskControl, task_instruction
 from coding_agent.tools.docker_runner import DockerSandbox
 
 
@@ -53,6 +55,11 @@ class TerminalUI:
             indexer=self.project_indexer,
             session_context=self.session_context,
         )
+        self._worker: Thread | None = None
+        self._control: TaskControl | None = None
+        self._last_result = None
+        self._last_audit_report: Path | None = None
+        self._clarification: str | None = None
 
     def run(self) -> None:
         self.console.print(Panel.fit(
@@ -78,6 +85,7 @@ class TerminalUI:
             try:
                 user_input = self.console.input("[bold cyan]You> [/bold cyan]").strip()
             except (EOFError, KeyboardInterrupt):
+                self._stop_task()
                 self.console.print("\nGoodbye.")
                 return
 
@@ -87,8 +95,60 @@ class TerminalUI:
             lower = user_input.lower()
 
             if lower in {"exit", "quit"}:
+                self._stop_task()
                 self.console.print("Goodbye.")
                 return
+
+            action, detail = task_instruction(user_input)
+            if action == "skip_performance":
+                self.config.agent.skip_performance_review = True
+                self.console.print("Performance review will be skipped on subsequent review passes this session.")
+                continue
+
+            if self._worker and self._worker.is_alive():
+                if action in {"stop", "redirect"}:
+                    self._control.request_stop()
+                    self.console.print("Stopping at the next safe step.")
+                    if action == "redirect" and detail:
+                        self._start_task(detail, previous=self._worker)
+                elif action == "status" or is_task_request(user_input):
+                    self.console.print(self._control.status(), markup=False)
+                else:
+                    try:
+                        response = self.router.local_client.generate(
+                            f"Progress: {self._control.status()}\nQuestion: {user_input}",
+                            system_prompt="Answer briefly using only the supplied task progress.",
+                        )
+                        self.console.print(response.content, markup=False)
+                    except Exception:
+                        self.console.print(self._control.status(), markup=False)
+                continue
+
+            if lower in {"roll back the last change", "rollback", "revert the last agent commit"}:
+                self.console.print(self.loop.git_manager.revert_last_agent_commit(), markup=False)
+                continue
+
+            if action == "stop":
+                self._clarification = None
+                self.console.print("There is no running task.")
+                continue
+
+            if lower == "show me the audit report":
+                if self._last_audit_report and self._last_audit_report.is_file():
+                    self.console.print(self._last_audit_report.read_text(encoding="utf-8"), markup=False)
+                else:
+                    self.console.print("No audit report is available in this session.")
+                continue
+
+            if lower in {"what files did you touch?", "what did you change?"} and self._last_result:
+                result = self._last_result
+                self.console.print("\n".join(result.patch_diffs or result.delivery.changed_files) or "No file changes.", markup=False)
+                continue
+
+            if self._clarification is not None:
+                request, self._clarification = self._clarification, None
+                self._start_task(f"{request}\n\nUser clarification: {user_input}")
+                continue
 
             if lower == "health":
                 self._print_health_checks()
@@ -145,9 +205,8 @@ class TerminalUI:
                 self.console.print(report.model_dump(mode="json"))
                 continue
 
-            if lower.startswith("loop "):
-                result = self.loop.run(user_input[5:])
-                self.console.print(result.model_dump(mode="json"))
+            if lower.startswith("loop ") or is_task_request(user_input):
+                self._start_task(user_input[5:] if lower.startswith("loop ") else user_input)
                 continue
 
             if lower.startswith("memory search "):
@@ -191,6 +250,42 @@ class TerminalUI:
                 )
             except Exception as exc:
                 self.console.print(f"[bold red]Agent error> [/bold red]{exc}")
+
+    def _start_task(self, query: str, previous: Thread | None = None) -> None:
+        from coding_agent.interface.web_ui import _event_to_message
+
+        def progress(event: str, payload: dict) -> None:
+            message = _event_to_message(event, payload)
+            if message:
+                self.console.print(message, markup=False)
+
+        control = TaskControl(progress)
+        self._control = control
+
+        def work() -> None:
+            if previous is not None:
+                previous.join()
+            try:
+                self.loop.control = control
+                result = self.loop.run(query)
+                self._last_result = result
+                if result.audit_report_path:
+                    self._last_audit_report = result.audit_report_path
+                if result.status == "clarification":
+                    self._clarification = query
+                    self.console.print(result.unresolved_report, markup=False)
+                else:
+                    self.console.print(result.model_dump(mode="json"))
+            except Exception as exc:
+                self.console.print(f"Agent error: {exc}", markup=False)
+
+        self._worker = Thread(target=work, daemon=True)
+        self._worker.start()
+
+    def _stop_task(self) -> None:
+        if self._worker and self._worker.is_alive():
+            self._control.request_stop()
+            self._worker.join()
 
     def _print_health_checks(self) -> None:
         for check in self.router.health_checks():

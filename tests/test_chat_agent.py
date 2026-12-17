@@ -184,6 +184,21 @@ def test_ollama_generate_reports_cached_tokens(keep_alive, requests_mock, caplog
     assert "prompt_eval_cached_count=64" in caplog.text
 
 
+def test_ollama_generation_sends_a_schema_for_structured_work(requests_mock):
+    from coding_agent.tools.structured_patch import StructuredPatchPayload
+
+    config = AppSettings()
+    config.agent.generation_route = "ollama"
+    requests_mock.post("http://localhost:11434/api/generate", json={"response": "{}"})
+    schema = StructuredPatchPayload.model_json_schema()
+
+    ModelRouter(config).generate("Generate a patch", schema=schema)
+
+    request = requests_mock.last_request.json()
+    assert request["format"] == schema
+    assert request["options"]["temperature"] == 0
+
+
 @pytest.mark.parametrize("cache_enabled", [True, False])
 def test_claude_generate_configures_prompt_cache(cache_enabled, requests_mock, monkeypatch, caplog):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")

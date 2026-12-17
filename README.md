@@ -6,7 +6,7 @@ Autonomous Coding Agent is a Python tool for inspecting repositories, making cod
 
 ## How It Works
 
-Terminal chat can inspect files and project history. Start an editing task with `loop` in the terminal or submit it in the browser. The editing loop plans the task, applies a patch, then runs available tests, static analysis, and model review. If a check fails, the loop can try a targeted fix up to the configured iteration limit. When `tools.git_auto_commit` is enabled, the loop attempts a Git commit after checks pass.
+Both interfaces accept plain-language edits and read-only questions. The editing loop parses requirements and constraints, plans the task, applies a structured patch, and runs tests, static analysis, and four model review passes. Python tasks also run mutation testing and coverage by default. Failed checks go back to the fixer until the iteration limit. Accepted deliveries include a ZIP under `app.output_dir` with changed files, project docs and tests, a diff, and verification results. Full audits include the audit report.
 
 ### Model Routing
 
@@ -18,7 +18,7 @@ The default `auto` route uses Qwen2.5-Coder 7B through Ollama for ordinary chat 
 | `ollama` | Ollama | Ollama | Ollama | Ollama |
 | `claude` | Claude | Claude | Ollama | Claude |
 
-In an open terminal, `route` changes chat, generation and review immediately. The fixer and cross-file auditor keep their startup clients. For an entirely local model workflow, set `agent.generation_route: ollama` in `config.yaml` before launching. Web tasks construct a fresh loop from the tab's settings.
+In an open terminal, `route` changes chat and subsequent coding tasks. The `ollama` route keeps parsing and planning local and uses Ollama for generation, fixes, and review. In `auto`, the agent uses Claude for intent and design when an API key is configured and falls back to built-in parsing and planning rules if needed. Web tasks use the tab's settings.
 
 ---
 
@@ -36,7 +36,7 @@ In an open terminal, `route` changes chat, generation and review immediately. Th
    $env:ANTHROPIC_API_KEY = "sk-ant-..."
    ```
 
-4. **Docker** *(optional)* for the sandbox helper
+4. **Docker Desktop or Docker Engine** for the default isolated verification workflow
 
 5. **Git**
 
@@ -108,7 +108,7 @@ python main.py [OPTIONS]
 
 The terminal indexes the selected project at startup. Ask “Where is model routing implemented?” to inspect the repository using file listing, file reads, text search, project-memory search and Git status. Use `index` to refresh the index after external edits.
 
-For edits, enter `loop add pagination to the users endpoint`. For a full audit, enter `loop debug this`. In the browser, submit the same tasks without the `loop` prefix.
+Enter `add pagination to the users endpoint` for an edit or `debug this` for a full audit. `loop <task>` explicitly starts the editing workflow. While a task runs, `status` shows the current stage, `stop` pauses at the next safe step, and `instead, <task>` stops the current task before starting the replacement. `skip the performance pass this time` changes subsequent reviews in the current interface session. `roll back the last change` reverts the latest accepted agent commit when the Git working tree is clean.
 
 After a terminal loop finishes, ask “Which files changed?” Chat can use its recent loop summaries and tool observations, including observations made before switching providers. `clear` starts a fresh terminal conversation. Persisted project preferences and decisions remain available.
 
@@ -148,8 +148,9 @@ Edit `config.yaml` to change these defaults.
 | `models.claude_prompt_caching` | `true` | Enable Anthropic prompt caching for Claude chat and generation |
 | `models.ollama_base_url` | `http://localhost:11434` | Ollama server URL |
 | `models.ollama_keep_alive` | `10m` | How long Ollama keeps the local model loaded after chat or generation |
-| `tools.git_auto_commit` | `true` | Commit passing changes |
-| `tools.mutation_testing` | `false` | Run mutation and coverage checks |
+| `tools.git_auto_commit` | `true` | Save Git checkpoints and commit passing changes when the project starts with a clean working tree |
+| `tools.use_docker_sandbox` | `true` | Run tests and analysis on disposable project copies inside Docker |
+| `tools.mutation_testing` | `true` | Require Python coverage of at least 85% and a mutation score above 80% when the tool generates mutants |
 | `memory.enabled` | `true` | Enable persistent ChromaDB memory |
 | `memory.top_k` | `5` | Memory entries retrieved per task |
 | `app.interface` | `terminal` | Default interface |
@@ -212,7 +213,9 @@ Older installations keep their unscoped records in the `project_memory` collecti
 
 ## Workspace and Sandbox
 
-Structured patches can create, replace, and append to files within the selected project. The editing loop runs tests and static analysis against the local workspace. The optional Docker helper can run pytest with a read-only project mount, networking disabled, a 512 MB memory limit, and one CPU.
+Structured patches can create, replace, and append to files within the selected project. By default, checks run in Docker on disposable copies with networking disabled, a 512 MB memory limit, and one CPU. The initial sandbox image build needs access to its base image and tool packages. Projects with extra dependencies need those dependencies available in the image. If Docker is unavailable, required checks block delivery. `tools.use_docker_sandbox: false` explicitly runs checks on the host.
+
+For a task that starts with a clean Git working tree, the agent saves applied versions under `refs/coding-agent/checkpoints/<session_id>` and commits accepted changes to the current branch. The session log includes the ID and the outcome of each checkpoint.
 
 Claude requests send prompt context to Anthropic. Dependency checks send package names and available versions to OSV.
 

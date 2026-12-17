@@ -227,3 +227,40 @@ def test_web_settings_are_validated_and_applied_per_task(tmp_path, monkeypatch):
                         {"ollama_base_url": "unexpected"}]:
             assert client.post("/tasks", json={"query": "task", "settings": invalid}).status_code == 422
     assert config.agent.max_iterations == 7 and config.agent.generation_route == "auto"
+
+
+def test_running_web_task_accepts_status_and_stop(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from coding_agent.interface import web_ui
+    from coding_agent.orchestrator.task_control import TaskInterrupted
+
+    started = Event()
+    continue_task = Event()
+
+    def run(loop, query):
+        loop.control.record("generation_started", {"summary": "Preparing the first patch"})
+        started.set()
+        assert continue_task.wait(5)
+        try:
+            loop.control.checkpoint()
+        except TaskInterrupted:
+            return SimpleNamespace(model_dump=lambda mode: {"status": "stopped"})
+        pytest.fail("Stop request did not reach the running loop")
+
+    monkeypatch.setattr(web_ui.AgentLoop, "run", run)
+    app = web_ui._make_app(AppSettings(), tmp_path)
+    with TestClient(app) as client:
+        task_id = client.post("/tasks", json={"query": "build an app"}).json()["task_id"]
+        try:
+            assert started.wait(5)
+            endpoint = f"/tasks/{task_id}/message"
+            assert "Preparing the first patch" in client.post(endpoint, json="status").json()["message"]
+            assert client.post(endpoint, json="stop").status_code == 200
+        finally:
+            continue_task.set()
+        assert '"status": "stopped"' in client.get(f"/stream/{task_id}").text

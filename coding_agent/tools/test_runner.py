@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +13,19 @@ class TestPlan:
     reason: str = ""
 
 
+def is_test_path(path: str) -> bool:
+    file = Path(path)
+    return (
+        any(part in {"test", "tests", "__tests__"} for part in file.parts[:-1])
+        or file.stem.startswith("test_")
+        or file.stem.endswith(("_test", ".test", ".spec"))
+    )
+
+
+def root_python_tests(root: Path) -> list[Path]:
+    return sorted(path for path in root.glob("*.py") if path.is_file() and is_test_path(path.name))
+
+
 class TestRunner:
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self.runner = runner or CommandRunner()
@@ -23,9 +35,14 @@ class TestRunner:
         commands: list[list[str]] = []
         reasons: list[str] = []
 
-        if (root / "pyproject.toml").exists() or (root / "pytest.ini").exists() or (root / "tests").exists():
-            pytest_command = shutil.which("pytest")
-            python_command = shutil.which("python") or shutil.which("py")
+        package_json = root / "package.json"
+        python_directories = (root / "test", root / "tests")
+        if (root / "pyproject.toml").exists() or (root / "pytest.ini").exists() or root_python_tests(root) or any(
+            directory.is_dir() and (not package_json.exists() or any(directory.rglob("*.py")))
+            for directory in python_directories
+        ):
+            pytest_command = self.runner.executable("pytest")
+            python_command = self.runner.executable("python") or self.runner.executable("py")
             if pytest_command:
                 commands.append([pytest_command])
                 reasons.append("Detected Python tests and pytest executable")
@@ -35,9 +52,8 @@ class TestRunner:
             else:
                 reasons.append("Detected Python tests, but no Python or pytest executable is on PATH")
 
-        package_json = root / "package.json"
         if package_json.exists():
-            npm_command = shutil.which("npm")
+            npm_command = self.runner.executable("npm")
             if npm_command and self._package_has_test_script(package_json):
                 commands.append([npm_command, "test"])
                 reasons.append("Detected package.json test script")

@@ -113,9 +113,15 @@ class OllamaClient:
             )
         return payload
 
-    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
+    def generate(
+        self, prompt: str, system_prompt: str | None = None, *, schema: dict[str, Any] | None = None,
+    ) -> ModelResponse:
         full_prompt = prompt if not system_prompt else f"{system_prompt}\n\nUser request:\n{prompt}"
-        payload = self._post("generate", {"prompt": full_prompt})
+        body: dict[str, Any] = {"prompt": full_prompt}
+        if schema is not None:
+            body["format"] = schema
+            body["options"] = {"temperature": 0}
+        payload = self._post("generate", body)
         return ModelResponse(
             provider=self.provider,
             model=self.config.local_model,
@@ -205,6 +211,14 @@ class OllamaClient:
             )
         except requests.RequestException as exc:
             return HealthCheck(self.provider, False, f"Ollama unavailable: {exc}")
+
+
+def generate_json(
+    client: ModelClient, prompt: str, system_prompt: str | None, schema: dict[str, Any],
+) -> ModelResponse:
+    if isinstance(client, OllamaClient):
+        return client.generate(prompt, system_prompt=system_prompt, schema=schema)
+    return client.generate(prompt, system_prompt=system_prompt)
 
 
 class ClaudeClient:

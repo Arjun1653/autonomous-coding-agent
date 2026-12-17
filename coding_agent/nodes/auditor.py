@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from pydantic import BaseModel, Field, ValidationError
 from coding_agent.memory.project_index import IndexedFile, ProjectIndex
 from coding_agent.nodes.reviewer import ReviewSeverity
 from coding_agent.tools.dependency_graph import DependencyGraphBuilder
-from coding_agent.tools.model_clients import ModelClient, ModelResponse
+from coding_agent.tools.model_clients import ModelClient, ModelResponse, generate_json
 
 
 class AuditFinding(BaseModel):
@@ -48,6 +49,11 @@ class AuditReport(BaseModel):
     unconfirmed_findings: list[AuditFinding] = Field(default_factory=list)
     delivery_status: str | None = None
     stop_reason: str | None = None
+    iterations: int = 0
+    elapsed_seconds: float = 0.0
+    checkpoints: int = 0
+    detected_findings: list[AuditFinding] = Field(default_factory=list)
+    scan_complete: bool = True
 
     @property
     def results(self) -> list[FileAuditResult]:
@@ -59,7 +65,7 @@ class AuditReport(BaseModel):
 
     @property
     def complete(self) -> bool:
-        return self.files_scanned > 0 and all(result.complete for result in self.results)
+        return self.scan_complete and self.files_scanned > 0 and all(result.complete for result in self.results)
 
     @property
     def passed(self) -> bool:
@@ -88,6 +94,7 @@ class AuditHistory:
             finding for key, finding in self.seen.items() if key not in self.outstanding
         ]
         report.issues_found = len(self.seen)
+        report.detected_findings = list(self.seen.values())
         report.issues_fixed = len(report.resolved_findings)
         report.issues_remaining = len(self.outstanding)
         self.clean_passes = self.clean_passes + 1 if report.passed else 0
@@ -105,9 +112,20 @@ class AuditorNode:
         self.cross_file_client = cross_file_client
         self.dependency_graph_builder = dependency_graph_builder or DependencyGraphBuilder()
 
-    def run(self, project_index: ProjectIndex) -> AuditReport:
+    def run(
+        self, project_index: ProjectIndex, *, checkpoint: Callable[[], None] | None = None,
+        on_file: Callable[[list[FileAuditResult], int], None] | None = None,
+    ) -> AuditReport:
         ordered_files = self._ordered_files(project_index)
-        file_results = [self._audit_file(indexed_file) for indexed_file in ordered_files]
+        file_results = []
+        for indexed_file in ordered_files:
+            if checkpoint:
+                checkpoint()
+            file_results.append(self._audit_file(indexed_file))
+            if on_file:
+                on_file(file_results, len(ordered_files))
+        if checkpoint:
+            checkpoint()
         cross = self._cross_file_review(project_index, file_results)
         count = sum(len(result.findings) for result in [*file_results, cross])
         report = AuditReport(
@@ -132,6 +150,9 @@ class AuditorNode:
             f"Issues fixed: {report.issues_fixed}",
             f"Issues remaining: {report.issues_remaining}",
             f"Clean passes: {report.clean_passes}",
+            f"Iterations: {report.iterations}",
+            f"Elapsed seconds: {report.elapsed_seconds:.1f}",
+            f"Git checkpoints: {report.checkpoints}",
             *([f"Delivery: {report.delivery_status}"] if report.delivery_status else []),
             *([report.stop_reason] if report.stop_reason else []),
             "",
@@ -168,6 +189,12 @@ class AuditorNode:
         if report.resolved_findings:
             lines.extend(["", "## Resolved findings", ""])
             lines.extend(f"- {f.file} ({f.location}): {f.issue}" for f in report.resolved_findings)
+        if report.detected_findings:
+            lines.extend(["", "## Findings by category", ""])
+            for category in sorted({finding.category for finding in report.detected_findings}):
+                found = sum(finding.category == category for finding in report.detected_findings)
+                resolved = sum(finding.category == category for finding in report.resolved_findings)
+                lines.append(f"- {category}: {found} found, {resolved} resolved")
         return "\n".join(lines).rstrip() + "\n"
 
     def write_report(self, report: AuditReport, output_dir: str | Path) -> Path:
@@ -191,9 +218,11 @@ class AuditorNode:
         except (OSError, UnicodeDecodeError) as exc:
             return FileAuditResult(file=name, passed=False, complete=False, summary=str(exc))
         prompt = self._file_prompt(indexed_file, source)
-        response = self.local_client.generate(
+        response = generate_json(
+            self.local_client,
             prompt,
             system_prompt="You are a codebase audit reviewer. Return strict JSON only.",
+            schema=_FileAuditPayload.model_json_schema(),
         )
         return self._parse_response(name, response)
 
@@ -216,9 +245,11 @@ class AuditorNode:
             )
             + "\nFile reviews:\n" + "\n".join(f"- {r.file}: {r.summary}" for r in file_results)
         )
-        response = self.cross_file_client.generate(
+        response = generate_json(
+            self.cross_file_client,
             prompt,
             system_prompt="You are a cross-file code audit reviewer. Return strict JSON only.",
+            schema=_FileAuditPayload.model_json_schema(),
         )
         return self._parse_response("cross-file review", response)
 

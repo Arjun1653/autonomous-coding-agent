@@ -1,10 +1,13 @@
 from pathlib import Path
 import json
+from zipfile import ZipFile
 
 from coding_agent.config import AgentConfig, AppConfig, AppSettings
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
 from coding_agent.orchestrator.graph import AgentLoop
+from coding_agent.orchestrator.task_control import TaskControl
+from coding_agent.tools.command_runner import CommandResult
 from coding_agent.tools.model_clients import HealthCheck, ModelResponse
 from coding_agent.tools.dep_auditor import DependencyAuditError
 
@@ -78,11 +81,19 @@ class FailsOnceTester:
 
 
 def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
-    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"))
+    class CalculatorRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            return ModelResponse("ollama", "test", json.dumps({"operations": [
+                {"operation": "create", "path": "calculator.py", "content": "def add(a, b):\n    return a + b\n"},
+                {"operation": "create", "path": "tests/test_calculator.py", "content": "from calculator import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"},
+                {"operation": "create", "path": "README.md", "content": "Run tests with pytest.\n"},
+            ]}))
+
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"))
     loop = AgentLoop(
         config=config,
         project_root=tmp_path,
-        router=FakeRouter(),
+        router=CalculatorRouter(),
         tester=PassingTester(),
         reviewer=PassingReviewer(),
     )
@@ -92,6 +103,56 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
     assert result.status == "passed"
     assert result.fix_attempts == []
     assert result.log_path.exists()
+    assert result.delivery.changed_files == ["calculator.py", "tests/test_calculator.py", "README.md"]
+    with ZipFile(result.delivery.bundle_path) as bundle:
+        assert {"project/calculator.py", "project/tests/test_calculator.py", "project/README.md"} <= set(bundle.namelist())
+        assert b"+def add(a, b):" in bundle.read("changes.diff")
+
+
+def test_malformed_generation_cannot_pass_against_unchanged_workspace(tmp_path):
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"), agent=AgentConfig(max_iterations=1))
+    loop = AgentLoop(config, tmp_path, router=FakeRouter(), tester=PassingTester(), reviewer=PassingReviewer())
+
+    result = loop.run("build a calculator")
+
+    assert result.status == "failed"
+    assert result.delivery.bundle_path is None
+    assert "Invalid structured patch" in result.unresolved_report
+
+
+def test_stop_before_patch_keeps_workspace_unchanged(tmp_path):
+    class StoppingRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            control.request_stop()
+            return ModelResponse("ollama", "test", '{"operations":[{"operation":"create","path":"app.py","content":"pass"}]}')
+
+    control = TaskControl()
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"))
+    loop = AgentLoop(
+        config, tmp_path, router=StoppingRouter(), tester=PassingTester(), reviewer=PassingReviewer(), control=control,
+    )
+
+    result = loop.run("build an app")
+
+    assert result.status == "stopped"
+    assert not (tmp_path / "app.py").exists()
+    assert result.delivery.bundle_path is None
+
+
+def test_automatic_formatting_rejects_semantic_changes(tmp_path):
+    class FakeFormatter:
+        def run(self, command, cwd):
+            return CommandResult(command, cwd, 0, "value = 2\n", "")
+
+    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs"))
+    loop = AgentLoop(config, tmp_path, router=FakeRouter(), tester=PassingTester(), reviewer=PassingReviewer())
+    loop._sandbox_runner = FakeFormatter()
+    loop._applied_files = {"app.py"}
+    verification = VerificationSummary(static_analysis=[
+        CheckSummary(name="ruff check .", passed=False, skipped=False, detail="I001 import block formatting"),
+    ])
+
+    assert loop._format_python_patch(verification, {"app.py": "value = 1\n"}, "format check") is None
 
 
 def test_agent_loop_requests_fix_plan_when_checks_fail(tmp_path):

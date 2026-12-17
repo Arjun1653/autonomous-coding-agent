@@ -74,5 +74,5 @@ project_index:
 tools:
   use_docker_sandbox: true
   git_auto_commit: true
-  mutation_testing: false
+  mutation_testing: true
 

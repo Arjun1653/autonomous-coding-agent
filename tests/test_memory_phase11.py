@@ -51,7 +51,10 @@ class FakeRouter:
         self.claude_client = FakeNoPrefsClient()
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
-        return ModelResponse(provider="fake", model="fake", content="generated plan")
+        return ModelResponse(
+            provider="fake", model="fake",
+            content='{"operations":[{"operation":"create","path":"api.py","content":"pass\\n"}]}',
+        )
 
 
 class PassingTester:

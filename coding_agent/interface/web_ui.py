@@ -4,8 +4,9 @@ import asyncio
 import json
 import queue
 import threading
-import time
 import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +14,29 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from coding_agent.config import AppSettings, GenerationRoute
 from coding_agent.memory.chroma_store import ChromaStore
+from coding_agent.orchestrator.chat_agent import ChatAgent
 from coding_agent.orchestrator.graph import AgentLoop, AgentLoopResult
+from coding_agent.orchestrator.intent_parser import is_task_request
 from coding_agent.orchestrator.router import ModelRouter
+from coding_agent.orchestrator.session_context import SessionContext
+from coding_agent.orchestrator.task_control import TaskControl, task_instruction
+from coding_agent.tools.git_manager import GitManager
 
 
 class SessionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     max_iterations: int | None = Field(default=None, ge=1, strict=True)
     generation_route: GenerationRoute | None = None
+    skip_performance_review: bool | None = None
+
+
+@dataclass
+class BrowserSession:
+    context: SessionContext = field(default_factory=SessionContext)
+    last_result: AgentLoopResult | None = None
+    last_audit_report: Path | None = None
+    clarification: str | None = None
+    skip_performance: bool = False
 
 
 _CHAT_HTML = """\
@@ -150,6 +166,10 @@ const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 
 let currentEventSource = null;
+let currentTaskId = null;
+let redirectQuery = '';
+let busy = false;
+const conversation = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 
 const settingsDialog = document.getElementById('settings-dialog');
 const iterationsInput = document.getElementById('settings-iterations');
@@ -189,7 +209,6 @@ document.getElementById('settings-form').onsubmit = event => {
 function setStatus(busy, text) {
   statusDot.className = busy ? 'busy' : '';
   statusText.textContent = text;
-  sendBtn.disabled = busy;
 }
 
 function addMessage(role, content, id) {
@@ -232,9 +251,22 @@ function closeDiff() {
 
 function sendMessage() {
   const text = input.value.trim();
-  if (!text || sendBtn.disabled) return;
+  if (!text || (busy && !currentTaskId)) return;
   input.value = '';
   addMessage('user', text);
+  if (busy) {
+    fetch(`/tasks/${currentTaskId}/message`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(text)
+    }).then(response => response.json()).then(reply => {
+      addMessage('agent', reply.message || 'This task has already ended.');
+      if (reply.redirect) {
+        redirectQuery = reply.redirect;
+        if (!busy) startRedirect();
+      }
+    }).catch(() => addMessage('agent', 'Could not reach the running task.'));
+    return;
+  }
+  busy = true;
   setStatus(true, 'Working…');
 
   const agentId = 'agent-' + Date.now();
@@ -245,16 +277,18 @@ function sendMessage() {
   fetch('/tasks', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({query: text, settings})
+    body: JSON.stringify({query: text, settings, conversation})
   }).then(r => {
     if (!r.ok) return r.text().then(t => Promise.reject(new Error(r.status + ': ' + t)));
     return r.json();
   }).then(({task_id}) => {
+    currentTaskId = task_id;
     currentEventSource = new EventSource('/stream/' + task_id);
     currentEventSource.onmessage = onSSEMessage;
     currentEventSource.onerror = onSSEError;
   }).catch((err) => {
     updateMessage(agentId, 'Error submitting task: ' + (err && err.message || err));
+    busy = false;
     setStatus(false, 'Error');
   });
 
@@ -265,38 +299,61 @@ function sendMessage() {
       updateMessage(agentId, buffer);
     } else if (data.type === 'done') {
       const r = data.result;
-      let summary = `Status: ${r.status}\\nIterations: ${r.iterations}`;
+      let summary = r.message || `Status: ${r.status}\\nIterations: ${r.iterations}`;
       if (r.unresolved_report) summary += '\\n\\n' + r.unresolved_report;
+      if (r.delivery?.notes?.length && r.status === 'passed') summary += '\\n\\n' + r.delivery.notes.join('\\n');
       if (r.dependency_notes?.length) summary += '\\n\\n' + r.dependency_notes.join('\\n');
       if (r.audit_report) {
-        summary += `\\n\\nAudit: ${r.audit_report.issues_found} issues found, ${r.audit_report.issues_remaining} remaining.`;
+        summary += '\\n\\n' + r.generation;
       }
       buffer = summary;
       updateMessage(agentId, buffer);
-      if (r.patch_events && r.patch_events.length) {
+      const diffs = r.patch_diffs?.length ? r.patch_diffs : r.patch_events;
+      if (diffs?.length) {
         const link = document.createElement('a');
         link.href = '#';
         link.className = 'view-changes';
         link.textContent = 'View changes';
         link.addEventListener('click', event => {
           event.preventDefault();
-          showDiff(r.patch_events);
+          showDiff(diffs);
         });
         document.getElementById(agentId).querySelector('.bubble').appendChild(link);
       }
+      if (r.delivery?.bundle_path) {
+        const link = document.createElement('a');
+        link.href = `/tasks/${currentTaskId}/delivery`;
+        link.className = 'view-changes';
+        link.textContent = 'Download delivery';
+        agentDiv.querySelector('.bubble').appendChild(link);
+      }
+      busy = false;
+      currentTaskId = null;
       setStatus(false, 'Ready');
       currentEventSource.close();
+      startRedirect();
     } else if (data.type === 'error') {
       updateMessage(agentId, 'Error: ' + data.message);
+      busy = false;
+      currentTaskId = null;
       setStatus(false, 'Error');
       currentEventSource.close();
     }
   }
 
   function onSSEError() {
+    busy = false;
+    currentTaskId = null;
     setStatus(false, 'Connection error');
     if (currentEventSource) currentEventSource.close();
   }
+}
+
+function startRedirect() {
+  if (!redirectQuery) return;
+  input.value = redirectQuery;
+  redirectQuery = '';
+  sendMessage();
 }
 
 input.addEventListener('keydown', (e) => {
@@ -316,7 +373,7 @@ def _make_app(config: AppSettings, project_root: Path):
     """Build and return the FastAPI application. Import guards keep fastapi optional."""
     try:
         from fastapi import FastAPI, Body
-        from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+        from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
     except ImportError as exc:
         raise RuntimeError(
             "Web UI requires fastapi and uvicorn. "
@@ -330,6 +387,11 @@ def _make_app(config: AppSettings, project_root: Path):
 
     # task_id -> progress_queue; cleaned up after the stream closes
     _tasks: dict[str, queue.Queue] = {}
+    controls: dict[str, tuple[TaskControl, AppSettings, BrowserSession | None]] = {}
+    conversations: OrderedDict[str, BrowserSession] = OrderedDict()
+    deliveries: OrderedDict[str, Path] = OrderedDict()
+    project_lock = threading.Lock()
+    delivery_lock = threading.Lock()
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
@@ -340,35 +402,127 @@ def _make_app(config: AppSettings, project_root: Path):
         )
 
     @app.post("/tasks")
-    async def create_task(query: str = Body(default=""), settings: SessionSettings | None = Body(default=None)):
+    async def create_task(
+        query: str = Body(default=""), settings: SessionSettings | None = Body(default=None),
+        conversation: str | None = Body(default=None, max_length=100),
+    ):
         task_config = config.model_copy(deep=True)
         if settings is not None:
             task_config.agent = task_config.agent.model_copy(update=settings.model_dump(exclude_none=True))
         task_id = uuid.uuid4().hex
         progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         _tasks[task_id] = progress_queue
+        session = None
+        if conversation:
+            session = conversations.setdefault(conversation, BrowserSession())
+            conversations.move_to_end(conversation)
+            if len(conversations) > 100:
+                conversations.popitem(last=False)
+
+        def emit_progress(event_type: str, payload: dict) -> None:
+            message = _event_to_message(event_type, payload)
+            if message:
+                progress_queue.put({"type": "progress", "message": message})
+
+        control = TaskControl(emit_progress)
+        controls[task_id] = control, task_config, session
+
+        def done(message: str) -> None:
+            progress_queue.put({"type": "done", "result": {"message": message}})
 
         def run_loop():
-            # Fresh AgentLoop per request — avoids shared _failure_counts and
-            # the logger monkey-patching race that occurred with a shared instance.
             try:
-                request_loop = AgentLoop(config=task_config, project_root=project_root, memory_store=memory_store)
-                original_write = request_loop.logger.write_event
-
-                def emit_write(session_id, event_type, payload):
-                    original_write(session_id, event_type, payload)
-                    msg = _event_to_message(event_type, payload)
-                    if msg:
-                        progress_queue.put({"type": "progress", "message": msg})
-
-                request_loop.logger.write_event = emit_write
-                result = request_loop.run(query)
+                with project_lock:
+                    request = query.strip()
+                    if session is not None:
+                        action, _ = task_instruction(request)
+                        lower = request.lower().rstrip("?.!")
+                        if action == "skip_performance":
+                            session.skip_performance = True
+                            done("Performance review will be skipped for this browser session.")
+                            return
+                        if lower in {"rollback", "roll back the last change", "revert the last agent commit"}:
+                            done(GitManager(project_root).revert_last_agent_commit())
+                            return
+                        latest = session.last_result
+                        if lower == "show me the audit report":
+                            path = session.last_audit_report
+                            done(path.read_text(encoding="utf-8") if path and path.is_file() else "No audit report is available in this session.")
+                            return
+                        if latest and lower in {"what files did you touch", "what did you change"}:
+                            done("\n".join(latest.patch_diffs or latest.delivery.changed_files) or "No file changes.")
+                            return
+                        if session.clarification is not None and action != "stop":
+                            request = f"{session.clarification}\n\nUser clarification: {request}"
+                            session.clarification = None
+                        elif action == "stop":
+                            session.clarification = None
+                            done("There is no running task.")
+                            return
+                        elif not (is_task_request(request) or lower.startswith("loop ")):
+                            chat = ChatAgent(task_config, project_root, memory_store=memory_store, session_context=session.context)
+                            done(chat.respond(request).content)
+                            return
+                        if request.lower().startswith("loop "):
+                            request = request[5:]
+                        if session.skip_performance:
+                            task_config.agent.skip_performance_review = True
+                    request_loop = AgentLoop(
+                        config=task_config, project_root=project_root, memory_store=memory_store,
+                        session_context=session.context if session else None, control=control,
+                    )
+                    result = request_loop.run(request)
+                    if session is not None:
+                        session.last_result = result
+                        if result.audit_report_path:
+                            session.last_audit_report = result.audit_report_path
+                        if result.status == "clarification":
+                            session.clarification = request
+                    if isinstance(result, AgentLoopResult) and result.delivery.bundle_path:
+                        with delivery_lock:
+                            deliveries[task_id] = result.delivery.bundle_path.resolve()
+                            if len(deliveries) > 100:
+                                deliveries.popitem(last=False)
                 progress_queue.put({"type": "done", "result": _serialise_result(result)})
             except Exception as exc:
                 progress_queue.put({"type": "error", "message": str(exc)})
 
         threading.Thread(target=run_loop, daemon=True).start()
         return {"task_id": task_id}
+
+    @app.post("/tasks/{task_id}/message")
+    def message(task_id: str, text: str = Body(..., max_length=4000)):
+        state = controls.get(task_id)
+        if state is None:
+            return JSONResponse({"message": "This task has already ended."}, status_code=404)
+        control, task_config, session = state
+        action, detail = task_instruction(text)
+        if action in {"stop", "redirect"}:
+            control.request_stop()
+            return {"message": "Stopping at the next safe step.", "redirect": detail}
+        if action == "skip_performance":
+            task_config.agent.skip_performance_review = True
+            if session is not None:
+                session.skip_performance = True
+            return {"message": "Performance review will be skipped on subsequent reviews this session."}
+        if action == "status":
+            return {"message": control.status()}
+        try:
+            answer = health_router.local_client.generate(
+                f"Progress: {control.status()}\nQuestion: {text}",
+                system_prompt="Answer briefly using only the supplied task progress.",
+            )
+            return {"message": answer.content}
+        except Exception:
+            return {"message": control.status()}
+
+    @app.get("/tasks/{task_id}/delivery")
+    async def get_delivery(task_id: str):
+        with delivery_lock:
+            path = deliveries.get(task_id)
+        if path is None or not path.is_file():
+            return JSONResponse({"error": "Delivery not found"}, status_code=404)
+        return FileResponse(path, filename=path.name, media_type="application/zip")
 
     @app.get("/stream/{task_id}")
     async def stream(task_id: str):
@@ -383,6 +537,7 @@ def _make_app(config: AppSettings, project_root: Path):
                     yield f"data: {json.dumps(item)}\n\n"
                     if item["type"] in {"done", "error"}:
                         _tasks.pop(task_id, None)
+                        controls.pop(task_id, None)
                         break
                 except queue.Empty:
                     yield ": heartbeat\n\n"
@@ -407,11 +562,18 @@ def _event_to_message(event_type: str, payload: dict) -> str | None:
         "task_parsed": lambda p: f"Task parsed: {p.get('mode', '')} — {p.get('summary', '')}",
         "project_indexed": lambda p: f"Indexed {p.get('files', 0)} files ({', '.join(str(l) for l in p.get('languages', []))})",
         "plan_created": lambda p: f"Plan ready: {p.get('summary', '')}",
+        "generation_started": lambda p: "Generating code…",
+        "verification_started": lambda p: f"Running verification checks for iteration {p['iteration']}…",
+        "review_started": lambda p: f"Running model review for iteration {p['iteration']}…",
+        "reproduction_started": lambda p: "Running baseline tests in the sandbox…",
+        "reproduction_completed": lambda p: p.get("summary", ""),
         "generation_completed": lambda p: f"Generation done via {p.get('provider', '')}:{p.get('model', '')}",
         "verification_completed": lambda p: f"Checks passed={p.get('checks_passed')} review_passed={p.get('review_passed')}",
         "fix_attempted": lambda p: f"Fix attempt {p.get('iteration', '')} via {p.get('provider', '')} (escalated={p.get('escalated')})",
         "patch_applied": lambda p: f"Patch applied: {p.get('summary', '')}",
         "patch_rejected": lambda p: f"Patch rejected at iteration {p.get('iteration', '')}: {p.get('reason', '')}",
+        "audit_started": lambda p: f"Scanning the project for audit iteration {p['iteration']}…",
+        "audit_file_completed": lambda p: p["summary"],
         "audit_scanned": lambda p: f"Audit scan {p['iteration']}: {p['issues_remaining']} open, {p['clean_passes']} consecutive clean",
         "audit_completed": lambda p: f"Audit: {p.get('files_scanned', 0)} files, {p.get('issues_found', 0)} issues found",
         "preferences_extracted": lambda p: f"Preferences extracted: {', '.join(p.get('keys', []))}",

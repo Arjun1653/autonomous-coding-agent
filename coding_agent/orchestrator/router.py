@@ -10,6 +10,7 @@ from coding_agent.tools.model_clients import (
     ModelClient,
     ModelResponse,
     OllamaClient,
+    generate_json,
 )
 
 # File-path tokens (e.g. MATRIMONY_AUDIT.md, src/routes/family.ts) are stripped
@@ -66,9 +67,14 @@ class ModelRouter:
         prompt: str,
         system_prompt: str | None = None,
         prompt_hint: str | None = None,
+        provider: str | None = None,
+        schema: dict[str, Any] | None = None,
     ) -> ModelResponse:
-        client = self.route_for_prompt(prompt if prompt_hint is None else prompt_hint)
-        return client.generate(prompt, system_prompt=system_prompt)
+        if provider is None:
+            client = self.route_for_prompt(prompt if prompt_hint is None else prompt_hint)
+        else:
+            client = next(client for client in (self.local_client, self.claude_client) if client.provider == provider)
+        return generate_json(client, prompt, system_prompt, schema) if schema is not None else client.generate(prompt, system_prompt=system_prompt)
 
     def chat(
         self,
