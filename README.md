@@ -1,63 +1,12 @@
 # Autonomous Coding Agent
 
-A self-correcting, agentic coding system that writes, debugs, tests, reviews, and iteratively fixes code on your behalf. Powered by **Claude** (Anthropic) for complex reasoning and **Qwen2.5-Coder 7B** (local, via Ollama) for the high-frequency iterative loop.
-
-This is not a one-shot code generator. It is a self-healing pipeline that runs until code is provably correct — or explains exactly why it cannot proceed.
-
----
-
-## Features
-
-- **4 operating modes** — auto-detected from plain English: Greenfield, Feature, Targeted Debug, Full Codebase Audit
-- **4-pass verification engine** — Requirements → Logic → Security → Performance
-- **Self-healing loop** — writes, tests, reviews, patches, and retries autonomously up to `max_iterations`
-- **Full codebase audit** — "debug this" triggers a whole-project scan ordered by dependency graph, repeating until two consecutive clean passes
-- **Persistent memory** — ChromaDB-backed preferences, decision log, rejection history, and bug history across sessions
-- **Workspace chat** — inspect files, search project memory and ask follow-up questions across model switches
-- **Prompt caching** — reuse matching prompt prefixes with Claude and local Qwen
-- **Docker sandbox** — generated code runs in an isolated container; host filesystem is never touched
-- **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
-- **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
-- **Git auto-commit** — every clean iteration commits with a meaningful message
-- **99 tests**
+Autonomous Coding Agent is a Python tool for inspecting repositories, making code changes, and running tests and review checks. It has a terminal interface and a browser UI. By default, routine requests use Qwen2.5-Coder 7B through Ollama, and selected requests use Claude through the Anthropic API.
 
 ---
 
 ## How It Works
 
-```
-Editing task (terminal loop or web submission, automatic route)
-         │
-         ▼
-   Intent Parser ──── auto-detects operating mode
-         │
-         ▼
-      Planner ──────── deterministic execution plan
-         │
-         ▼
-    Generator ──────── Claude or Qwen (auto-routed)
-         │
-         ▼
-  Tests + Static Analysis
-  (pytest / ruff / mypy / bandit / semgrep)
-         │
-         ▼
-   4-Pass Reviewer
-   ├─ Pass 1: Requirements  ◄── Qwen (local)
-   ├─ Pass 2: Logic         ◄── Qwen (local)
-   ├─ Pass 3: Security      ◄── Claude (cloud)
-   └─ Pass 4: Performance   ◄── Claude (cloud)
-         │
-    All passed?
-    YES ──► Package → Git commit → Deliver
-         │
-        NO
-         ▼
-   Fixer Node ──── targeted structured patch
-         │
-   Retry (up to max_iterations)
-   Escalate to Claude after repeated failures
-```
+Terminal chat can inspect files and project history. Start an editing task with `loop` in the terminal or submit it in the browser. The editing loop plans the task, applies a patch, then runs available tests, static analysis, and model review. If a check fails, the loop can try a targeted fix up to the configured iteration limit. When `tools.git_auto_commit` is enabled, the loop attempts a Git commit after checks pass.
 
 ### Model Routing
 
@@ -73,20 +22,6 @@ In an open terminal, `route` changes chat, generation and review immediately. Th
 
 ---
 
-## Hardware Requirements
-
-| Component | Requirement |
-|-----------|-------------|
-| GPU | NVIDIA RTX 4050 6GB VRAM (or equivalent) |
-| VRAM usage | ~4.5 GB for Qwen2.5-Coder 7B (Q4 quantized) |
-| System RAM | 16 GB recommended |
-| Storage | 20 GB free (Ollama model + Docker image + logs) |
-| CUDA | 12.x or later |
-
-Ollama serves the configured local model. Claude calls send their prompt context to Anthropic. Dependency lookups send package information to OSV.
-
----
-
 ## Prerequisites
 
 1. **Python 3.11+**
@@ -98,13 +33,10 @@ Ollama serves the configured local model. Claude calls send their prompt context
 
 3. **Anthropic API key** for routes that call Claude — [console.anthropic.com](https://console.anthropic.com)
    ```powershell
-   # Windows — set for current session
    $env:ANTHROPIC_API_KEY = "sk-ant-..."
-
-   # Or add to your PowerShell profile for persistence
    ```
 
-4. **Docker Desktop** *(optional but strongly recommended)* — for sandboxed code execution
+4. **Docker** *(optional)* for the sandbox helper
 
 5. **Git**
 
@@ -156,7 +88,7 @@ python main.py --interface web
 # Opens at http://localhost:7860
 ```
 
-Open **Settings** to set the maximum iterations and choose automatic routing, local Ollama, or Claude for code generation. **Apply** uses your choices for subsequent tasks in the current project and tab, including after a refresh. Choose **Use defaults** and then **Apply** to restore the server configuration. The selected route also governs review, fix escalation and cross-file auditing for the new task, as shown in Model Routing.
+In the browser, open **Settings** to change the iteration limit or [model route](#model-routing). **Apply** saves your choices for later tasks in that project and tab, including after a refresh. Choose **Use defaults**, then **Apply**, to restore the server settings for the tab.
 
 ### Full CLI reference
 
@@ -203,7 +135,7 @@ After a terminal loop finishes, ask “Which files changed?” Chat can use its 
 
 ## Configuration
 
-All behaviour is controlled through `config.yaml` — no code changes needed to tune the agent.
+Edit `config.yaml` to change these defaults.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -216,9 +148,8 @@ All behaviour is controlled through `config.yaml` — no code changes needed to 
 | `models.claude_prompt_caching` | `true` | Enable Anthropic prompt caching for Claude chat and generation |
 | `models.ollama_base_url` | `http://localhost:11434` | Ollama server URL |
 | `models.ollama_keep_alive` | `10m` | How long Ollama keeps the local model loaded after chat or generation |
-| `tools.use_docker_sandbox` | `true` | Run generated code in Docker (strongly recommended) |
-| `tools.git_auto_commit` | `true` | Auto-commit each clean iteration |
-| `tools.mutation_testing` | `false` | Enable mutation testing (slow — enable when needed) |
+| `tools.git_auto_commit` | `true` | Commit passing changes |
+| `tools.mutation_testing` | `false` | Run mutation and coverage checks |
 | `memory.enabled` | `true` | Enable persistent ChromaDB memory |
 | `memory.top_k` | `5` | Memory entries retrieved per task |
 | `app.interface` | `terminal` | Default interface |
@@ -237,52 +168,29 @@ Set `app.log_level` to `DEBUG` to see cache metrics in `coding_agent/logs/agent.
 
 ## Operating Modes
 
-### Greenfield
-Builds something new from scratch. Agent plans the architecture, generates code, runs the verification loop, and delivers only when all checks pass.
+The task description determines the mode.
 
-### Feature
-Adds to an existing project. Indexes the codebase first, understands current patterns, generates only what is needed. **Existing tests must still pass** after the addition — regressions are fixed before delivery.
+| Mode | Example request |
+|------|-----------------|
+| Greenfield | Build a new command-line tool to convert CSV to JSON |
+| Feature | Add pagination to the users endpoint |
+| Targeted debug | Fix the error when a CSV contains an empty column name |
+| Full audit | Audit this project |
 
-### Targeted Debug
-Fixes a specific bug you describe. Reproduces the failure in the Docker sandbox, performs root cause analysis, applies a targeted fix, and adds a regression test so the bug can never silently return.
-
-### Full Audit
-Triggered by: `debug this` / `find all bugs` / `audit this` / `check everything`.
-
-In the terminal, run `loop debug this`. In the web UI, enter `debug this`. Each scan reviews indexed files and cross-file interactions. Findings drive targeted patches, followed by a fresh index and scan. Delivery requires passing checks, review, and two consecutive clean scans by default. The final Markdown report records resolved findings and anything still open at the iteration limit.
-
-**Sample audit report:**
-```
-AUDIT COMPLETE
-==============
-Files scanned:        47
-Issues found:         23
-Issues fixed:         23
-Issues remaining:     0
-Iterations required:  3
-
-Issues by category:
-  Runtime errors      6  →  6 fixed
-  Logic flaws         4  →  4 fixed
-  Security            5  →  5 fixed
-  Performance         3  →  3 fixed
-  Structural          5  →  5 fixed
-```
+A full audit scans indexed files and checks for issues across files. After a fix, the agent reindexes the workspace and scans again. A successful audit requires passing checks and, by default, two consecutive clean scans. The Markdown report lists resolved and outstanding findings.
 
 ---
 
-## 4-Pass Verification Engine
-
-Every piece of code — written, fixed, or modified — goes through four independent review passes. A single failure in any pass sends the code back for targeted fixing.
+## Code Review
 
 | Pass | Focus | Model in automatic routing |
 |------|-------|-------|
-| 1 — Requirements | Does the code do exactly what was asked? | Qwen (local) |
-| 2 — Logic & Control Flow | Can every branch be traced to a valid outcome? | Qwen (local) |
-| 3 — Security & Safety | Could this be exploited or crash in production? | Claude |
-| 4 — Performance & Robustness | Will this hold up under real-world load? | Claude |
+| 1 | Requirements and edge cases | Qwen (local) |
+| 2 | Logic and control flow | Qwen (local) |
+| 3 | Security and safety | Claude |
+| 4 | Performance and robustness | Claude |
 
-Static analysis tools (ruff, mypy, bandit, semgrep for Python; eslint, tsc for JS/TS) run alongside every pass and feed their output as additional context.
+The reviewer receives output from the tests and static analysis tools available in the workspace. Supported tools include Ruff, mypy, Bandit, Semgrep, ESLint, and TypeScript's `tsc`.
 
 ---
 
@@ -297,81 +205,33 @@ Older installations keep their unscoped records in the `project_memory` collecti
 | Preferences | Languages, libraries, naming conventions, code style |
 | Decision log | Why each architectural choice was made |
 | Rejection memory | Approaches you said no to, with reason |
-| Bug history | Every bug found and how it was fixed |
+| Bug history | Recorded bugs and fixes |
 | Project structure | File layout, module names, existing functions |
-
-A preference or decision stated in session 1 is automatically applied in session 2 without being re-stated.
 
 ---
 
-## Security & Safety Design
+## Workspace and Sandbox
 
-- Generated code runs inside a **Docker container** — `--network=none`, `--memory=512m`, `--cpus=1`
-- Structured patches only support `create`, `replace`, and `append` — no delete or move without explicit review
-- `WorkspaceEditor` resolves structured patch targets against the configured project root
-- Bandit + Semgrep run on every code output as part of Pass 3 before delivery
+Structured patches can create, replace, and append to files within the selected project. The editing loop runs tests and static analysis against the local workspace. The optional Docker helper can run pytest with a read-only project mount, networking disabled, a 512 MB memory limit, and one CPU.
+
+Claude requests send prompt context to Anthropic. Dependency checks send package names and available versions to OSV.
+
+### Dependency advisory checks
+
+Before writing a generated patch or a fix, the agent compares the current and proposed dependency declarations. It queries OSV for added packages and changed versions. A match on an exact version blocks the entire patch and sends the advisory IDs to the fixer. If the lookup fails, the agent reports the incomplete check and can retry. [OSV batch API](https://google.github.io/osv.dev/post-v1-querybatch/)
+
+Coverage includes pip requirements files, Python project and build dependencies in `pyproject.toml`, npm dependency groups in `package.json`, and versions introduced in uv, Poetry, npm and npm shrinkwrap lockfiles. The query sends package names, ecosystems and exact versions when available. For ranges and tags, package-level matches appear in the task result for review. Local and direct references are reported as unverified. This check covers changed declarations and lockfile entries. It does not resolve or install packages.
 
 ---
 
 ## Project Structure
 
-```
-autonomous-coding-agent/
-├── main.py                          Entry point — argparse CLI
-├── config.yaml                      All settings
-├── pyproject.toml                   Package definition + optional extras
-│
-├── coding_agent/
-│   ├── config.py                    Typed config loader (Pydantic)
-│   ├── logging_setup.py
-│   │
-│   ├── interface/
-│   │   ├── terminal_ui.py           Rich terminal chat interface
-│   │   └── web_ui.py                FastAPI + SSE web UI at localhost:7860
-│   │
-│   ├── orchestrator/
-│   │   ├── graph.py                 AgentLoop orchestrator
-│   │   ├── router.py                Provider selection and automatic chat fallback
-│   │   ├── chat_agent.py            Read-only tool calls for terminal chat
-│   │   ├── session_context.py       Conversation, tool observations and loop summaries
-│   │   ├── state.py                 AgentState, TaskSpec, OperatingMode
-│   │   ├── intent_parser.py         Mode detection from natural language
-│   │   └── iteration_logger.py      JSONL session event logging
-│   │
-│   ├── nodes/
-│   │   ├── parser.py                Requirements parser node
-│   │   ├── planner.py               Execution planner node
-│   │   ├── generator.py             Code generation node
-│   │   ├── reviewer.py              4-pass verification engine
-│   │   ├── auditor.py               Whole-codebase audit node
-│   │   ├── fixer.py                 Targeted fix generator
-│   │   ├── tester.py                Test runner + static analysis node
-│   │   └── deliverer.py             Final packaging node
-│   │
-│   ├── memory/
-│   │   ├── chroma_store.py          ChromaDB with in-memory fallback
-│   │   ├── preferences.py           LLM-extracted preference memory
-│   │   ├── decision_log.py          Architectural decision recording
-│   │   ├── context_injector.py      Memory → prompt context injection
-│   │   └── project_index.py         Codebase indexer + dependency graph
-│   │
-│   └── tools/
-│       ├── model_clients.py         Ollama and Claude generation and chat adapters
-│       ├── workspace_tools.py       File, text search, Git and memory inspection
-│       ├── command_runner.py        Shell command runner
-│       ├── patch_manager.py         Structured JSON patch applier
-│       ├── git_manager.py           Git auto-commit helper
-│       ├── test_runner.py           pytest / npm test wrapper
-│       ├── static_analysis.py       ruff / mypy / bandit / semgrep wrappers
-│       ├── docker_runner.py         Docker sandbox with graceful fallback
-│       ├── mutation_runner.py       mutmut + pytest-cov runners
-│       └── dependency_graph.py      Import graph builder (AST-based)
-│
-├── sandbox/
-│   └── Dockerfile                   Python 3.11-slim, non-root agent user
-│
-└── tests/                           Test suite — run with pytest
-```
+- CLI entry point and defaults. [main.py](main.py) · [config.yaml](config.yaml)
+- Terminal and web interfaces. [interface](coding_agent/interface/)
+- Chat, model routing, and the editing loop. [orchestrator](coding_agent/orchestrator/)
+- Generation, review, fixes, and audits. [nodes](coding_agent/nodes/)
+- Project indexing and persistent memory. [memory](coding_agent/memory/)
+- Model adapters, patching, and verification tools. [tools](coding_agent/tools/)
 
 ---
 
@@ -381,42 +241,3 @@ autonomous-coding-agent/
 python -m pip install -e ".[dev,web]"
 python -m pytest tests/ -v
 ```
-
-If `python` is not on your PATH (Windows), use the full path:
-
-```powershell
-C:\Users\<you>\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests/ -v
-```
-
-Expected with web test dependencies installed: **93 passed**, with one existing collection warning.
-
----
-
-## Roadmap
-
-All 16 phases of the original SRS are implemented and tested.
-
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 0 | Project scaffold, config, logging, terminal UI | Done |
-| 1 | Ollama + Claude clients, health checks, routing | Done |
-| 2 | OperatingMode, TaskSpec, intent parser | Done |
-| 3 | Project indexer, AST extraction, dependency graph, ChromaDB | Done |
-| 4 | Command runner, workspace editor, Git manager, planner | Done |
-| 5 | Test runner, static analysis (ruff/mypy/bandit/semgrep/eslint) | Done |
-| 6 | 4-pass reviewer with strict JSON contract | Done |
-| 7 | AgentLoop orchestrator, IterationLogger, fixer, deliverer | Done |
-| 8 | Structured JSON patch schema — create/replace/append only | Done |
-| 9 | Full self-healing loop — re-check after patch, retry cap, escalation, Git commit | Done |
-| 10 | AuditorNode — whole-codebase audit, dependency-aware order, Markdown report | Done |
-| 11 | PreferenceMemory, DecisionLog, ContextInjector — persistent cross-session memory | Done |
-| 12 | FastAPI web UI with SSE streaming, dark-mode chat, diff panel | Done |
-| 13 | Docker sandbox — network isolation, memory cap, graceful fallback | Done |
-| 14 | MutationRunner + CoverageRunner — test suite strength verification | Done |
-| 15 | argparse CLI, optional dependency groups, terminal docker/memory/reject/decide commands | Done |
-
-### Dependency advisory checks
-
-Before writing a generated patch or a fix, the agent compares the current and proposed dependency declarations. It queries OSV for added packages and changed versions. A match on an exact version blocks the entire patch and sends the advisory IDs to the fixer. If the lookup fails, the agent reports the incomplete check and can retry. [OSV batch API](https://google.github.io/osv.dev/post-v1-querybatch/)
-
-Coverage includes pip requirements files, Python project and build dependencies in `pyproject.toml`, npm dependency groups in `package.json`, and versions introduced in uv, Poetry, npm and npm shrinkwrap lockfiles. The query sends package names, ecosystems and exact versions when available. For ranges and tags, package-level matches appear in the task result for review. Local and direct references are reported as unverified. This check covers changed declarations and lockfile entries. It does not resolve or install packages.
