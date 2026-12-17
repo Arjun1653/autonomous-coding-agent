@@ -13,4 +13,5 @@ def test_workspace_config_loads():
 
     assert config.app.name == "Autonomous Coding Agent"
     assert config.agent.max_iterations == 10
+    assert config.models.ollama_keep_alive == "10m"
 

@@ -14,11 +14,12 @@ This is not a one-shot code generator. It is a self-healing pipeline that runs u
 - **Full codebase audit** — "debug this" triggers a whole-project scan ordered by dependency graph, repeating until two consecutive clean passes
 - **Persistent memory** — ChromaDB-backed preferences, decision log, rejection history, and bug history across sessions
 - **Workspace chat** — inspect files, search project memory and ask follow-up questions across model switches
+- **Prompt caching** — reuse matching prompt prefixes with Claude and local Qwen
 - **Docker sandbox** — generated code runs in an isolated container; host filesystem is never touched
 - **Two interfaces** — Rich terminal UI (default) and FastAPI web UI at `localhost:7860` with live SSE streaming
 - **Mutation testing** — verifies test suite strength via mutmut (80% kill-ratio threshold enforced)
 - **Git auto-commit** — every clean iteration commits with a meaningful message
-- **93 tests**
+- **99 tests**
 
 ---
 
@@ -212,7 +213,9 @@ All behaviour is controlled through `config.yaml` — no code changes needed to 
 | `agent.repeated_fix_escalation_count` | `3` | Failures on the same issue before escalating to Claude |
 | `models.local_model` | `qwen2.5-coder:7b` | Ollama model name |
 | `models.claude_model` | `claude-sonnet-4-6` | Claude model |
+| `models.claude_prompt_caching` | `true` | Enable Anthropic prompt caching for Claude chat and generation |
 | `models.ollama_base_url` | `http://localhost:11434` | Ollama server URL |
+| `models.ollama_keep_alive` | `10m` | How long Ollama keeps the local model loaded after chat or generation |
 | `tools.use_docker_sandbox` | `true` | Run generated code in Docker (strongly recommended) |
 | `tools.git_auto_commit` | `true` | Auto-commit each clean iteration |
 | `tools.mutation_testing` | `false` | Enable mutation testing (slow — enable when needed) |
@@ -220,6 +223,15 @@ All behaviour is controlled through `config.yaml` — no code changes needed to 
 | `memory.top_k` | `5` | Memory entries retrieved per task |
 | `app.interface` | `terminal` | Default interface |
 | `app.log_level` | `INFO` | Logging verbosity |
+
+### Prompt caching
+
+Each request generates a fresh response. Reusing a prompt prefix reduces the work needed to process its input.
+
+- **Claude** uses Anthropic's five-minute cache. Claude Sonnet 4.6 requires a cacheable prefix of at least 1,024 tokens. Cache writes cost more than standard input, and cache reads cost less. Set `models.claude_prompt_caching` to `false` to disable it. [Anthropic prompt caching docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+- **Qwen via Ollama** automatically reuses matching prompt tokens while the model is loaded and the prefix is available. The supplied config requests a 10-minute keep-alive after each chat or generation request. Set `models.ollama_keep_alive` to `null` to use the server setting, or `0` to request immediate unload. [Ollama keep-alive docs](https://docs.ollama.com/faq#how-do-i-keep-a-model-loaded-in-memory-or-make-it-unload-immediately)
+
+Set `app.log_level` to `DEBUG` to see cache metrics in `coding_agent/logs/agent.log`. Claude logs `cache_read_input_tokens` and `cache_creation_input_tokens`. Ollama logs `prompt_eval_cached_count` when available and `prompt_eval_duration_ns` otherwise. [Claude cache metrics](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance) · [Ollama cache metrics](https://docs.ollama.com/api/chat)
 
 ---
 

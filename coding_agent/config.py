@@ -19,9 +19,11 @@ class ModelConfig(BaseModel):
     local_model: str = "qwen2.5-coder:7b"
     local_model_timeout_seconds: int = 120
     ollama_base_url: str = "http://localhost:11434"
+    ollama_keep_alive: str | int | None = None
     claude_model: str = "claude-sonnet-4-6"
     claude_timeout_seconds: int = 120
     claude_max_tokens: int = 4096
+    claude_prompt_caching: bool = True
 
 
 GenerationRoute = Literal["auto", "ollama", "claude"]

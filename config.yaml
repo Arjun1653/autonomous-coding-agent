@@ -9,8 +9,10 @@ models:
   local_model: qwen2.5-coder:7b
   local_model_timeout_seconds: 120
   ollama_base_url: http://localhost:11434
+  ollama_keep_alive: 10m
   claude_model: claude-sonnet-4-6
   claude_timeout_seconds: 120
+  claude_prompt_caching: true
 
 agent:
   max_iterations: 10

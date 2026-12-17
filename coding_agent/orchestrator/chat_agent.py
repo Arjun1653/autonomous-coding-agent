@@ -84,16 +84,16 @@ class ChatAgent:
         return (
             "You are an intelligent, concise Autonomous Coding Agent assistant.\n"
             f"You are currently opened inside the user's project directory: {self.project_root}\n\n"
-            "Workspace overview:\n"
-            f"{repo_map}"
-            f"{memory_section}"
-            f"{shared_section}\n\n"
             "Instructions:\n"
             "- You already know the project folder and path above—never ask the user where the folder is or what files are inside it.\n"
             "- When asked to explore, understand, explain, review, or find anything in the project, immediately call "
             "`list_files`, `read_file`, `search_files`, `search_memory`, or `git_status` to inspect the actual contents before answering.\n"
             "- Base all statements about files, symbols, and behavior strictly on what you observed in the workspace or tool outputs.\n"
-            "- If the user wants automated multi-step code editing, test runs, and verification, you can also remind them they can run `loop <task>`."
+            "- If the user wants automated multi-step code editing, test runs, and verification, you can also remind them they can run `loop <task>`.\n\n"
+            "Workspace overview:\n"
+            f"{repo_map}"
+            f"{memory_section}"
+            f"{shared_section}"
         )
 
     def respond(

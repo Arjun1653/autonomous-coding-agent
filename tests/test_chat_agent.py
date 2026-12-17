@@ -126,17 +126,25 @@ def test_router_chat_falls_back_to_local_when_claude_unavailable():
     assert res.content == "local fallback"
 
 
-def test_ollama_chat_parses_json_tool_call_in_content(requests_mock):
+def test_ollama_chat_retries_tool_request_with_keep_alive(requests_mock, caplog):
     config = AppSettings().models
+    config.ollama_keep_alive = "10m"
     client = OllamaClient(config)
+    caplog.set_level("DEBUG", logger="coding_agent.tools.model_clients")
     requests_mock.post(
         "http://localhost:11434/api/chat",
-        json={
-            "message": {
-                "role": "assistant",
-                "content": '{"name": "list_files", "arguments": {"path": "."}}',
-            }
-        },
+        [
+            {"status_code": 400},
+            {
+                "json": {
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"name": "list_files", "arguments": {"path": "."}}',
+                    },
+                    "prompt_eval_duration": 1_500_000,
+                }
+            },
+        ],
     )
     res = client.chat(
         [{"role": "user", "content": "list files"}],
@@ -145,6 +153,64 @@ def test_ollama_chat_parses_json_tool_call_in_content(requests_mock):
     assert len(res.tool_calls) == 1
     assert res.tool_calls[0].name == "list_files"
     assert res.tool_calls[0].arguments == {"path": "."}
+    initial, retry = (request.json() for request in requests_mock.request_history)
+    assert "tools" in initial
+    assert "tools" not in retry
+    assert initial["keep_alive"] == retry["keep_alive"] == "10m"
+    assert "cache_control" not in initial
+    assert "prompt_eval_duration_ns=1500000" in caplog.text
+
+
+@pytest.mark.parametrize("keep_alive", [None, "10m", 0])
+def test_ollama_generate_reports_cached_tokens(keep_alive, requests_mock, caplog):
+    config = AppSettings().models
+    config.ollama_keep_alive = keep_alive
+    client = OllamaClient(config)
+    caplog.set_level("DEBUG", logger="coding_agent.tools.model_clients")
+    requests_mock.post(
+        "http://localhost:11434/api/generate",
+        json={"response": " fresh response ", "prompt_eval_cached_count": 64},
+    )
+
+    result = client.generate("User prompt", system_prompt="System prompt")
+
+    assert result.content == "fresh response"
+    sent = requests_mock.last_request.json()
+    assert sent["prompt"] == "System prompt\n\nUser request:\nUser prompt"
+    if keep_alive is None:
+        assert "keep_alive" not in sent
+    else:
+        assert sent["keep_alive"] == keep_alive
+    assert "prompt_eval_cached_count=64" in caplog.text
+
+
+@pytest.mark.parametrize("cache_enabled", [True, False])
+def test_claude_generate_configures_prompt_cache(cache_enabled, requests_mock, monkeypatch, caplog):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    config = AppSettings().models
+    config.claude_prompt_caching = cache_enabled
+    client = ClaudeClient(config)
+    caplog.set_level("DEBUG", logger="coding_agent.tools.model_clients")
+    requests_mock.post(
+        "https://api.anthropic.com/v1/messages",
+        json={
+            "content": [{"type": "text", "text": " fresh response "}],
+            "usage": {"cache_read_input_tokens": 1024, "cache_creation_input_tokens": 150},
+        },
+    )
+
+    result = client.generate("User prompt", system_prompt="System prompt")
+
+    assert result.content == "fresh response"
+    sent = requests_mock.last_request.json()
+    assert sent["system"] == "System prompt"
+    assert sent["messages"] == [{"role": "user", "content": "User prompt"}]
+    if cache_enabled:
+        assert sent["cache_control"] == {"type": "ephemeral"}
+        assert "cache_read_input_tokens=1024 cache_creation_input_tokens=150" in caplog.text
+    else:
+        assert "cache_control" not in sent
+        assert "Claude prompt cache" not in caplog.text
 
 
 def test_claude_chat_handles_tool_use_and_tool_result(requests_mock, monkeypatch):
@@ -172,6 +238,7 @@ def test_claude_chat_handles_tool_use_and_tool_result(requests_mock, monkeypatch
     assert res.tool_calls[0].name == "read_file"
     sent = requests_mock.last_request.json()
     assert sent["max_tokens"] == 4096
+    assert sent["cache_control"] == {"type": "ephemeral"}
     assert sent["messages"][2]["content"][0]["type"] == "tool_result"
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -10,6 +11,9 @@ from uuid import uuid4
 import requests
 
 from coding_agent.config import ModelConfig
+
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -80,19 +84,38 @@ class OllamaClient:
         self.config = config
         self.base_url = config.ollama_base_url.rstrip("/")
 
-    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
-        full_prompt = prompt if not system_prompt else f"{system_prompt}\n\nUser request:\n{prompt}"
-        response = requests.post(
-            f"{self.base_url}/api/generate",
-            json={
-                "model": self.config.local_model,
-                "prompt": full_prompt,
-                "stream": False,
-            },
-            timeout=self.config.local_model_timeout_seconds,
-        )
+    def _post(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
+        body = {"model": self.config.local_model, "stream": False, **body}
+        if self.config.ollama_keep_alive is not None:
+            body["keep_alive"] = self.config.ollama_keep_alive
+
+        url = f"{self.base_url}/api/{endpoint}"
+        timeout = self.config.local_model_timeout_seconds
+        response = requests.post(url, json=body, timeout=timeout)
+        if response.status_code == 400 and "tools" in body:
+            body.pop("tools")
+            response = requests.post(url, json=body, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
+
+        cached_tokens = payload.get("prompt_eval_cached_count")
+        if cached_tokens is not None:
+            _log.debug(
+                "Ollama prompt cache for %s: prompt_eval_cached_count=%s",
+                self.config.local_model,
+                cached_tokens,
+            )
+        elif (duration := payload.get("prompt_eval_duration")) is not None:
+            _log.debug(
+                "Ollama prompt evaluation for %s: prompt_eval_duration_ns=%s",
+                self.config.local_model,
+                duration,
+            )
+        return payload
+
+    def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
+        full_prompt = prompt if not system_prompt else f"{system_prompt}\n\nUser request:\n{prompt}"
+        payload = self._post("generate", {"prompt": full_prompt})
         return ModelResponse(
             provider=self.provider,
             model=self.config.local_model,
@@ -123,11 +146,7 @@ class OllamaClient:
             else:
                 ollama_messages.append({"role": role, "content": msg.get("content", "")})
 
-        body: dict[str, Any] = {
-            "model": self.config.local_model,
-            "messages": ollama_messages,
-            "stream": False,
-        }
+        body: dict[str, Any] = {"messages": ollama_messages}
         if tools:
             body["tools"] = [
                 {
@@ -141,20 +160,7 @@ class OllamaClient:
                 for tool in tools
             ]
 
-        response = requests.post(
-            f"{self.base_url}/api/chat",
-            json=body,
-            timeout=self.config.local_model_timeout_seconds,
-        )
-        if response.status_code == 400 and "tools" in body:
-            body.pop("tools")
-            response = requests.post(
-                f"{self.base_url}/api/chat",
-                json=body,
-                timeout=self.config.local_model_timeout_seconds,
-            )
-        response.raise_for_status()
-        payload = response.json()
+        payload = self._post("chat", body)
         message = payload.get("message", {})
         content = (message.get("content") or "").strip()
 
@@ -211,6 +217,9 @@ class ClaudeClient:
     def _post_messages(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        cache_enabled = self.config.claude_prompt_caching
+        if cache_enabled:
+            body = {**body, "cache_control": {"type": "ephemeral"}}
         response = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -222,7 +231,16 @@ class ClaudeClient:
             timeout=self.config.claude_timeout_seconds,
         )
         response.raise_for_status()
-        return response.json()
+        payload = response.json()
+        if cache_enabled:
+            usage = payload.get("usage") or {}
+            _log.debug(
+                "Claude prompt cache for %s: cache_read_input_tokens=%s cache_creation_input_tokens=%s",
+                body["model"],
+                usage.get("cache_read_input_tokens", 0),
+                usage.get("cache_creation_input_tokens", 0),
+            )
+        return payload
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> ModelResponse:
         body: dict[str, Any] = {
