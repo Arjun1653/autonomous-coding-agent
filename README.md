@@ -10,7 +10,7 @@ Both interfaces accept plain-language tasks and read-only questions. For a codin
 
 ### Model Routing
 
-Ollama handles chat, planning, code generation, audits, local review, and every retry. After local verification passes, the agent sends Claude one request with the approved scope, final diff, and a summary of the checks. If Claude accepts, the agent writes a delivery ZIP under `app.output_dir` with changed files, docs, tests, the diff, and both verification reports. Full audits also include the audit report. If Claude rejects the result or the request fails, the agent reports the outcome and leaves the edits available in the workspace for inspection. A task that fails local checks uses zero Claude calls.
+Ollama handles chat, planning, code generation, audits, local review, and every retry. Every coding task must pass two consecutive rounds of local tests, static analysis, and review. A failing check resets the count. Full audits also meet the configured clean-scan requirement. After the clean rounds, the agent sends Claude one request with the approved scope, final diff, and a summary of the checks. If Claude accepts, the agent writes a delivery ZIP under `app.output_dir` with changed files, docs, tests, the diff, and both verification reports. Full audits also include the audit report. If Claude rejects the result or the request fails, the agent reports the outcome and leaves the edits available in the workspace for inspection. Reaching the iteration limit without two consecutive clean rounds uses zero Claude calls.
 
 ---
 
@@ -132,7 +132,7 @@ Edit `config.yaml` to change these defaults.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `agent.max_iterations` | `10` | Max fix attempts before escalating to user |
+| `agent.max_iterations` | `10` | Maximum verification rounds, including the second clean round |
 | `agent.audit_clean_passes_required` | `2` | Consecutive clean scans to complete an audit |
 | `agent.repeated_fix_escalation_count` | `3` | Repeated failures before the loop flags a retry as escalated locally |
 | `models.local_model` | `qwen2.5-coder:7b` | Ollama model name |

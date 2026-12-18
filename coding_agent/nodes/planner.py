@@ -132,7 +132,7 @@ class PlannerNode:
                     action=PlanAction.RUN_STATIC_ANALYSIS,
                     description="Run local verification and reviews. Fix failures with Ollama and repeat within the iteration limit.",
                 ),
-                PlanStep(action=PlanAction.DELIVER, description="After local verification passes, request one final Claude review and package accepted work."),
+                PlanStep(action=PlanAction.DELIVER, description="After two consecutive clean local rounds, request one final Claude review and package accepted work."),
             ]
         )
 

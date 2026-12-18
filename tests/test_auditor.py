@@ -271,3 +271,15 @@ def test_clean_audit_still_requires_passing_verification(tmp_path):
     assert result.fix_attempts == result.git_events == []
     assert "addition test failed" in result.audit_report_path.read_text()
 
+
+def test_single_clean_audit_scan_cannot_bypass_two_local_rounds(tmp_path):
+    loop = audit_loop(tmp_path, [CLEAN], FIX, 1)
+    loop.config.agent.audit_clean_passes_required = 1
+
+    result = loop.approve(loop.run("debug this").session_id)
+
+    assert result.status == "failed"
+    assert result.audit_report.clean_passes == 1
+    assert not loop.router.claude_client.calls
+    assert "Consecutive clean local rounds: 1/2" in result.unresolved_report
+

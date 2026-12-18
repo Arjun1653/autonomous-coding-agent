@@ -4,7 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from coding_agent.config import AgentConfig, AppConfig, AppSettings
+from coding_agent.config import AgentConfig, AppConfig, AppSettings, ToolsConfig
 from coding_agent.nodes.reviewer import ReviewReport
 from coding_agent.nodes.tester import CheckSummary, VerificationSummary
 from coding_agent.orchestrator.graph import AgentLoop
@@ -82,7 +82,8 @@ class FailsOnceTester:
         )
 
 
-def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
+@pytest.mark.parametrize("request_text", ["build a calculator", "add a calculator", "fix the calculator bug"])
+def test_agent_loop_delivers_after_two_clean_rounds_in_each_coding_mode(tmp_path, request_text):
     class CalculatorRouter(FakeRouter):
         def generate(self, prompt, system_prompt=None):
             return ModelResponse("ollama", "test", json.dumps({"operations": [
@@ -91,7 +92,10 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
                 {"operation": "create", "path": "README.md", "content": "Run tests with pytest.\n"},
             ]}))
 
-    config = AppSettings(app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"))
+    config = AppSettings(
+        app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"),
+        tools=ToolsConfig(use_docker_sandbox=False),
+    )
     loop = AgentLoop(
         config=config,
         project_root=tmp_path,
@@ -100,7 +104,7 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
         reviewer=PassingReviewer(),
     )
 
-    proposal = loop.run("build a calculator")
+    proposal = loop.run(request_text)
     assert proposal.status == "awaiting_approval"
     assert "Proposed scope" in proposal.unresolved_report and "Proposed plan" in proposal.unresolved_report
     assert not (tmp_path / "calculator.py").exists()
@@ -108,6 +112,8 @@ def test_agent_loop_delivers_when_checks_and_review_pass(tmp_path):
     result = loop.approve(proposal.session_id)
 
     assert result.status == "passed"
+    assert result.iterations == 2
+    assert "Consecutive clean local rounds: 2/2." in result.delivery.notes
     assert result.fix_attempts == []
     assert result.log_path.exists()
     assert result.delivery.changed_files == ["calculator.py", "tests/test_calculator.py", "README.md"]
@@ -213,11 +219,51 @@ def test_agent_loop_applies_structured_patch_when_fix_response_is_valid(tmp_path
         "def add(a, b):\n    return a + b\n"
     )
     assert result.status == "passed"
+    assert result.iterations == 3
     assert len(loop.router.local_client.calls) >= 1 and len(loop.router.claude_client.calls) == 1
     entries = [json.loads(line)["event"] for line in result.log_path.read_text().splitlines()]
     assert entries.index("plan_approved") < entries.index("generation_started")
     assert entries.index("fix_attempted") < entries.index("final_review_started") < entries.index("delivery_created")
     assert any("create" in event and "calculator.py" in event for event in result.patch_events)
+
+
+@pytest.mark.parametrize("limit", [3, 4])
+def test_failed_confirmation_resets_streak_and_claude_waits_for_two_fresh_rounds(tmp_path, limit):
+    class PatchRouter(FakeRouter):
+        def generate(self, prompt, system_prompt=None):
+            patch = '{"operations":[{"operation":"create","path":"app.py","content":"value = 1"}]}'
+            return ModelResponse("ollama", "test", patch)
+
+    class FailsSecondReview:
+        def run(self, task, changed_files, **kwargs):
+            assert not router.claude_client.calls
+            snapshots.append(changed_files.copy())
+            return ReviewReport(passed=len(snapshots) != 2, results=[])
+
+    snapshots = []
+    router = PatchRouter('{"operations":[{"operation":"replace","path":"app.py","content":"value = 2"}]}')
+    config = AppSettings(
+        app=AppConfig(logs_dir=tmp_path / "logs", output_dir=tmp_path / "output"),
+        agent=AgentConfig(max_iterations=limit),
+    )
+    loop = AgentLoop(config, tmp_path, router=router, tester=PassingTester(), reviewer=FailsSecondReview())
+
+    result = loop.approve(loop.run("Build an app").session_id)
+
+    assert snapshots == [{"app.py": value} for value in ["value = 1", "value = 1", "value = 2", "value = 2"][:limit]]
+    assert len(result.fix_attempts) == 1
+    events = [json.loads(line) for line in result.log_path.read_text().splitlines()]
+    assert [event["payload"]["clean_rounds"] for event in events if event["event"] == "local_clean_rounds"] == [1, 0, 1, 2][:limit]
+    if limit == 3:
+        assert result.status == "failed"
+        assert "1/2" in result.unresolved_report
+        assert not router.claude_client.calls
+    else:
+        assert result.status == "passed"
+        assert len(router.claude_client.calls) == 1
+        second_clean = next(i for i, event in enumerate(events) if event["payload"].get("clean_rounds") == 2)
+        final_review = next(i for i, event in enumerate(events) if event["event"] == "final_review_started")
+        assert second_clean < final_review
 
 
 def test_agent_loop_keeps_repeated_failures_local(tmp_path):
@@ -324,8 +370,8 @@ def test_dependency_rejection_reaches_fixer_and_allows_corrected_patch(tmp_path,
     blocked = loop.approve(loop.run("build a demo").session_id)
     assert blocked.status == "failed" and "TEST-1" in blocked.unresolved_report
     assert blocked.git_events == [] and not (tmp_path / "requirements.txt").exists()
-    config.agent.max_iterations = 2
+    config.agent.max_iterations = 3
     fixed = loop.approve(loop.run("build a demo").session_id)
-    assert fixed.status == "passed" and fixed.iterations == 2
+    assert fixed.status == "passed" and fixed.iterations == 3
     assert "TEST-1" in router.local_client.calls[0]
     assert (tmp_path / "requirements.txt").read_text() == "demo==2\n"

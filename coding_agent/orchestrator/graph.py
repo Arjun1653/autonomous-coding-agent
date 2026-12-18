@@ -40,6 +40,9 @@ from coding_agent.tools.model_clients import ModelResponse, OllamaClient
 from coding_agent.tools.test_runner import TestRunner, is_test_path
 
 
+REQUIRED_LOCAL_CLEAN_ROUNDS = 2
+
+
 class LoopStatus(str):
     pass
 
@@ -302,13 +305,17 @@ class AgentLoop:
         except (StructuredPatchError, OSError, ValueError) as exc:
             self._record_patch_error(session_id, 1, exc, patch_events, dependencies)
 
-        verification, review_report = self._verify(session_id, task, effective_changed_files, 1, dependencies)
+        clean_rounds = 0
+        limit = self.config.agent.max_iterations
+        for iterations in range(1, limit + 1):
+            verification, review_report = self._verify(session_id, task, effective_changed_files, iterations, dependencies)
+            clean = verification.passed and review_report.passed
+            clean_rounds = self._record_clean_round(session_id, iterations, clean, clean_rounds)
+            if clean_rounds >= REQUIRED_LOCAL_CLEAN_ROUNDS or iterations == limit:
+                break
+            if clean:
+                continue  # Confirm the same patch in a fresh round before delivery.
 
-        iterations = 1
-        while (
-            (not verification.passed or not review_report.passed)
-            and iterations < self.config.agent.max_iterations
-        ):
             self._checkpoint()
             failure_key = self.fixer._failure_key(verification, review_report)
             self._failure_counts[failure_key] = self._failure_counts.get(failure_key, 0) + 1
@@ -333,13 +340,6 @@ class AgentLoop:
             )
             if patch_applied:
                 effective_changed_files.update(patch_files)
-            iterations += 1
-            verification, review_report = self._verify(session_id, task, effective_changed_files, iterations, dependencies)
-
-        unresolved_report = None
-        if not verification.passed or not review_report.passed:
-            unresolved_report = self._unresolved_report(iterations, verification, review_report)
-            self.logger.write_event(session_id, "unresolved", {"report": unresolved_report})
 
         delivery = self.deliverer.run(
             task,
@@ -348,13 +348,19 @@ class AgentLoop:
             review_report=review_report,
             changed_files=list(effective_changed_files),
         )
+        progress = self._clean_round_progress(clean_rounds)
+        delivery.notes.append(progress)
         if self._reproduction_note:
             delivery.notes.append(self._reproduction_note)
-        if delivery.status == "passed":
+        if clean_rounds >= REQUIRED_LOCAL_CLEAN_ROUNDS:
             unresolved_report = self._final_review(
                 session_id, task, plan, delivery, verification, review_report, effective_changed_files,
                 memory_context=generation.response.content,
             )
+        else:
+            delivery.status = "failed"
+            unresolved_report = f"{progress} {self._unresolved_report(iterations, verification, review_report)}"
+            self.logger.write_event(session_id, "unresolved", {"report": unresolved_report})
         git_events = self._finish_delivery(session_id, task, delivery, verification)
         if delivery.status == "failed" and unresolved_report is None:
             unresolved_report = delivery.notes[-1]
@@ -469,6 +475,7 @@ class AgentLoop:
         patch_events: list[str] = []
         failure_counts: dict[str, int] = {}
         dependencies = DependencyChecks()
+        clean_rounds = 0
         partial_files: list[FileAuditResult] = []
 
         def audit_progress(results: list[FileAuditResult], total: int) -> None:
@@ -510,12 +517,13 @@ class AgentLoop:
                 session_id, task, changed_files, iteration, dependencies,
                 audit_summary=self.auditor.to_markdown(report), analysis=analysis,
             )
-            checks_passed = verification.passed and review.passed
-            if (checks_passed and report.clean_passes >= required) or iteration == limit:
+            clean = report.passed and verification.passed and review.passed
+            clean_rounds = self._record_clean_round(session_id, iteration, clean, clean_rounds)
+            if (clean_rounds >= REQUIRED_LOCAL_CLEAN_ROUNDS and report.clean_passes >= required) or iteration == limit:
                 break
             if not report.complete:
                 continue
-            if report.passed and checks_passed:
+            if clean:
                 continue  # Confirm with another full scan of the same workspace.
 
             self._checkpoint()
@@ -533,12 +541,13 @@ class AgentLoop:
 
         delivery = self.deliverer.run(task, iteration, verification, review, list(changed_files))
         progress = f"Audit recorded {report.clean_passes}/{required} consecutive clean scans."
-        delivery.notes.append(progress)
-        if report.clean_passes < required:
+        local_progress = self._clean_round_progress(clean_rounds)
+        delivery.notes.extend([progress, local_progress])
+        if report.clean_passes < required or clean_rounds < REQUIRED_LOCAL_CLEAN_ROUNDS:
             delivery.status = "failed"
         unresolved = None
         if delivery.status == "failed":
-            details = [progress, *(f"{f.file} ({f.location}): {f.issue}" for f in history.outstanding.values())]
+            details = [progress, local_progress, *(f"{f.file} ({f.location}): {f.issue}" for f in history.outstanding.values())]
             details.extend(f"{r.file}: {r.summary}" for r in report.results if not r.complete)
             if not report.files_scanned:
                 details.append("No project files were scanned.")
@@ -586,6 +595,18 @@ class AgentLoop:
         report.iterations = self._iteration
         report.elapsed_seconds = monotonic() - self._started
         report.checkpoints = self._checkpoints
+
+    @staticmethod
+    def _clean_round_progress(clean_rounds: int) -> str:
+        return f"Consecutive clean local rounds: {clean_rounds}/{REQUIRED_LOCAL_CLEAN_ROUNDS}."
+
+    def _record_clean_round(self, session_id: str, iteration: int, clean: bool, previous: int) -> int:
+        clean_rounds = previous + 1 if clean else 0
+        self.logger.write_event(session_id, "local_clean_rounds", {
+            "iteration": iteration, "clean_rounds": clean_rounds, "required": REQUIRED_LOCAL_CLEAN_ROUNDS,
+            "summary": self._clean_round_progress(clean_rounds),
+        })
+        return clean_rounds
 
     def _audit_fix_context(self, report: AuditReport, index: ProjectIndex) -> str:
         # File results already follow dependency order. Stable sorting preserves ties.

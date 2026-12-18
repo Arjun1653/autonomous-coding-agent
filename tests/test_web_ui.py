@@ -276,8 +276,12 @@ def test_web_approval_gates_writes_and_one_claude_request(tmp_path, monkeypatch,
     from coding_agent.interface.web_ui import _make_app
     from coding_agent.nodes.tester import CheckSummary, TesterNode, VerificationSummary
 
+    verification_rounds = []
+    local_reviews = []
+
     def verify(tester, root):
         assert (root / "app.py").is_file()
+        verification_rounds.append((root / "app.py").read_text())
         return VerificationSummary(tests=[CheckSummary(name="test", passed=True, skipped=False, detail="ok")])
 
     def ollama_response(request, context):
@@ -290,10 +294,13 @@ def test_web_approval_gates_writes_and_one_claude_request(tmp_path, monkeypatch,
         elif "implement the requested changes" in prompt:
             response = {"operations": [{"operation": "create", "path": "app.py", "content": "value = 1\n"}]}
         else:
+            local_reviews.append(prompt)
             response = {"passed": True, "summary": "Local checks passed", "findings": []}
         return {"response": json.dumps(response)}
 
     def claude_response(request, context):
+        assert len(verification_rounds) == 2
+        assert len(local_reviews) == 8
         body = request.json()
         assert body["max_tokens"] <= 1024
         evidence = json.loads(body["messages"][0]["content"])
